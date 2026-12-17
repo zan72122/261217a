@@ -1,0 +1,2107 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ふすまのむこう</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #121018;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // Logical coordinate system (iPad landscape proportions)
+  const W = 1180;
+  const H = 820;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    canvas.width = Math.floor(vw * dpr);
+    canvas.height = Math.floor(vh * dpr);
+    viewScale = Math.min(vw / W, vh / H);
+    viewOffsetX = (vw - W * viewScale) * 0.5;
+    viewOffsetY = (vh - H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Doorway geometry (exact center of 1180x820)
+  const DOOR = {
+    x: 330,
+    y: 108,
+    w: 520,
+    h: 492,
+    maxOpen: 452,
+    peekRest: 138,
+    peekLimit: 150
+  };
+
+  // =========================================================
+  // Gentle WebAudio Synthesizer (No external files, soft tones)
+  // =========================================================
+  const Sound = (() => {
+    let ac = null;
+    let master = null;
+    let slideGain = null;
+    let slideFilter = null;
+
+    function ensure() {
+      if (!ac) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return null;
+        ac = new AudioCtx();
+        const comp = ac.createDynamicsCompressor();
+        comp.threshold.value = -18;
+        comp.ratio.value = 6;
+        master = ac.createGain();
+        master.gain.value = 0.26;
+        master.connect(comp);
+        comp.connect(ac.destination);
+
+        // Continuous soft sliding noise source (modulated by fusuma velocity)
+        const len = ac.sampleRate * 2;
+        const buf = ac.createBuffer(1, len, ac.sampleRate);
+        const data = buf.getChannelData(0);
+        let last = 0;
+        for (let i = 0; i < len; i++) {
+          const white = Math.random() * 2 - 1;
+          last = (last + 0.06 * white) / 1.06;
+          data[i] = last * 2.2;
+        }
+        const src = ac.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+        slideFilter = ac.createBiquadFilter();
+        slideFilter.type = 'bandpass';
+        slideFilter.frequency.value = 420;
+        slideFilter.Q.value = 0.9;
+        slideGain = ac.createGain();
+        slideGain.gain.value = 0;
+        src.connect(slideFilter);
+        slideFilter.connect(slideGain);
+        slideGain.connect(master);
+        src.start();
+      }
+      if (ac.state === 'suspended') {
+        ac.resume().catch(() => {});
+      }
+      return ac;
+    }
+
+    function setSlideSpeed(speed) {
+      if (!ac || !slideGain) return;
+      const now = ac.currentTime;
+      const target = Math.min(0.16, speed * 0.00018);
+      slideGain.gain.setTargetAtTime(target, now, 0.035);
+      if (slideFilter) {
+        slideFilter.frequency.setTargetAtTime(360 + Math.min(280, speed * 0.22), now, 0.05);
+      }
+    }
+
+    function knock(freq = 310, gainAmt = 0.24) {
+      if (!ensure()) return;
+      const t = ac.currentTime;
+      const osc = ac.createOscillator();
+      const osc2 = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      osc2.type = 'triangle';
+      osc.frequency.setValueAtTime(freq * 1.12, t);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.72, t + 0.085);
+      osc2.frequency.setValueAtTime(freq * 1.95, t);
+      osc2.frequency.exponentialRampToValueAtTime(freq * 1.2, t + 0.045);
+
+      const g2 = ac.createGain();
+      g2.gain.setValueAtTime(gainAmt * 0.25, t);
+      g2.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(gainAmt, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+
+      osc.connect(g);
+      osc2.connect(g2);
+      g2.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc2.start(t);
+      osc.stop(t + 0.12);
+      osc2.stop(t + 0.06);
+    }
+
+    function woodStop(soft = false) {
+      if (!ensure()) return;
+      const t = ac.currentTime;
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(soft ? 190 : 165, t);
+      osc.frequency.exponentialRampToValueAtTime(95, t + 0.075);
+      g.gain.setValueAtTime(soft ? 0.11 : 0.16, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.09);
+    }
+
+    function pawHold() {
+      if (!ensure()) return;
+      const t = ac.currentTime;
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(220, t);
+      osc.frequency.linearRampToValueAtTime(265, t + 0.06);
+      osc.frequency.linearRampToValueAtTime(200, t + 0.12);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.11, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.14);
+    }
+
+    const PENTA = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25];
+    function swirlNote(idx, dizzyRatio) {
+      if (!ensure()) return;
+      const t = ac.currentTime;
+      const base = PENTA[idx % PENTA.length] * (1 + dizzyRatio * 0.18);
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(base, t);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.06, t + 0.11);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.085, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.15);
+    }
+
+    function dosun() {
+      if (!ensure()) return;
+      const t = ac.currentTime;
+
+      // Soft heavy plush thud
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(142, t);
+      osc.frequency.exponentialRampToValueAtTime(46, t + 0.30);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.45, t + 0.014);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.35);
+
+      // Soft tatami puff noise
+      const len = Math.floor(ac.sampleRate * 0.22);
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ac.sampleRate * 0.06));
+      }
+      const nSrc = ac.createBufferSource();
+      nSrc.buffer = buf;
+      const lp = ac.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 210;
+      const ng = ac.createGain();
+      ng.gain.value = 0.28;
+      nSrc.connect(lp);
+      lp.connect(ng);
+      ng.connect(master);
+      nSrc.start(t);
+
+      // Two gentle twinkling star notes
+      [0.20, 0.33].forEach((delay, i) => {
+        const so = ac.createOscillator();
+        const sg = ac.createGain();
+        so.type = 'sine';
+        so.frequency.value = i === 0 ? 523.25 : 659.25;
+        sg.gain.setValueAtTime(0.001, t + delay);
+        sg.gain.linearRampToValueAtTime(0.075, t + delay + 0.02);
+        sg.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.28);
+        so.connect(sg);
+        sg.connect(master);
+        so.start(t + delay);
+        so.stop(t + delay + 0.3);
+      });
+    }
+
+    function squish(pitchMul = 1) {
+      if (!ensure()) return;
+      const t = ac.currentTime;
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(240 * pitchMul, t);
+      osc.frequency.exponentialRampToValueAtTime(380 * pitchMul, t + 0.065);
+      osc.frequency.exponentialRampToValueAtTime(265 * pitchMul, t + 0.15);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.16, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.17);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.18);
+    }
+
+    function chime(freq = 587.33) {
+      if (!ensure()) return;
+      const t = ac.currentTime;
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.06, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.47);
+    }
+
+    return { ensure, setSlideSpeed, knock, woodStop, pawHold, swirlNote, dosun, squish, chime };
+  })();
+
+  // =========================================================
+  // Visitor Variations (8 distinct archetypes + palettes)
+  // =========================================================
+  const IRIS_COLORS = ['#6d4c3d', '#4a7c9b', '#5d8a66', '#8a6399', '#9c6b3b', '#3f7a7a'];
+  const ARCHETYPES = [
+    {
+      id: 'furball',
+      palettes: [
+        { main: '#7b68b8', light: '#9f8ee0', cheek: '#f79bb6', paw: '#6452a1' },
+        { main: '#d97559', light: '#f0987d', cheek: '#ffb8c6', paw: '#b85c43' },
+        { main: '#4f9a94', light: '#73bdb7', cheek: '#f7a1b5', paw: '#3b7d78' }
+      ],
+      knockFreq: 235,
+      knockPattern: [0.28, 0.46],
+      shadowY: 390, shadowRx: 115, shadowRy: 118,
+      makeEyes: () => [
+        { ox: -32, oy: -12, r: 34 },
+        { ox: 34, oy: -10, r: 31 }
+      ],
+      peekY: 358,
+      pawY: [330, 415]
+    },
+    {
+      id: 'cyclops_puff',
+      palettes: [
+        { main: '#f29cb8', light: '#ffc2d6', cheek: '#ff7597', paw: '#d97e9c' },
+        { main: '#78b8e0', light: '#a5d6f5', cheek: '#ff9ebb', paw: '#5c9bc4' },
+        { main: '#b993e8', light: '#d6baf7', cheek: '#ff9ec4', paw: '#9a73c9' }
+      ],
+      knockFreq: 280,
+      knockPattern: [0.26, 0.42, 0.58],
+      shadowY: 380, shadowRx: 105, shadowRy: 110,
+      makeEyes: () => [
+        { ox: 2, oy: -6, r: 50 }
+      ],
+      peekY: 355,
+      pawY: [350, 425]
+    },
+    {
+      id: 'dango_trio',
+      palettes: [
+        { top: '#f5a3b7', mid: '#fff7eb', bot: '#8cc27e', cheek: '#ff8da6', paw: '#fff7eb' },
+        { top: '#9ed2f5', mid: '#fff8ee', bot: '#f5c276', cheek: '#ff9ab2', paw: '#fff8ee' }
+      ],
+      knockFreq: 390,
+      knockPattern: [0.24, 0.37, 0.50],
+      shadowY: 365, shadowRx: 78, shadowRy: 165,
+      makeEyes: () => [
+        { ox: -18, oy: -112, r: 21 }, { ox: 20, oy: -112, r: 21 },
+        { ox: -20, oy: -6, r: 23 },   { ox: 22, oy: -6, r: 23 },
+        { ox: -22, oy: 102, r: 24 },  { ox: 22, oy: 102, r: 24 }
+      ],
+      peekY: 360,
+      pawY: [255, 365, 470]
+    },
+    {
+      id: 'pudding_tri',
+      palettes: [
+        { main: '#f5cc5c', light: '#ffe38c', top: '#8c4f2b', cheek: '#ff9191', paw: '#e0b543' },
+        { main: '#8ae0b8', light: '#b3f5d6', top: '#e8687a', cheek: '#ff94b2', paw: '#6bc49b' }
+      ],
+      knockFreq: 320,
+      knockPattern: [0.27, 0.52],
+      shadowY: 395, shadowRx: 112, shadowRy: 108,
+      makeEyes: () => [
+        { ox: -42, oy: 2, r: 24 },
+        { ox: 0, oy: -10, r: 27 },
+        { ox: 42, oy: 2, r: 24 }
+      ],
+      peekY: 365,
+      pawY: [365, 435]
+    },
+    {
+      id: 'piggyback_duo',
+      palettes: [
+        { main: '#8c7258', light: '#ad9074', sub: '#ffd166', cheek: '#f5989d', paw: '#735b44' },
+        { main: '#647d9c', light: '#849ebe', sub: '#ffadad', cheek: '#ff8fab', paw: '#4f6580' }
+      ],
+      knockFreq: 205,
+      knockPattern: [0.30, 0.52],
+      shadowY: 365, shadowRx: 112, shadowRy: 155,
+      makeEyes: () => [
+        { ox: -19, oy: -96, r: 20 }, { ox: 19, oy: -96, r: 20 },
+        { ox: -32, oy: 34, r: 32 },  { ox: 34, oy: 34, r: 32 }
+      ],
+      peekY: 378,
+      pawY: [285, 425]
+    },
+    {
+      id: 'cloud_fluff',
+      palettes: [
+        { main: '#eef4fc', light: '#ffffff', accent: '#ffd166', cheek: '#ffadc2', paw: '#dce7f5' },
+        { main: '#faeef7', light: '#ffffff', accent: '#90dbf4', cheek: '#ff9ebb', paw: '#edd8e8' }
+      ],
+      knockFreq: 440,
+      knockPattern: [0.25, 0.45],
+      shadowY: 255, shadowRx: 105, shadowRy: 85,
+      makeEyes: () => [
+        { ox: -28, oy: 0, r: 29 },
+        { ox: 28, oy: -3, r: 27 }
+      ],
+      peekY: 238,
+      pawY: [235, 295]
+    },
+    {
+      id: 'long_cat',
+      palettes: [
+        { main: '#f2c57c', light: '#ffe0a8', spot: '#d4844a', cheek: '#ff9aa2', paw: '#fff5e4' },
+        { main: '#b8c4d4', light: '#dae3f0', spot: '#7c8ba1', cheek: '#ffa3b8', paw: '#f5f8fc' }
+      ],
+      knockFreq: 350,
+      knockPattern: [0.22, 0.36, 0.60],
+      shadowY: 375, shadowRx: 95, shadowRy: 125,
+      makeEyes: () => [
+        { ox: -30, oy: 0, r: 30 },
+        { ox: 30, oy: 0, r: 30 }
+      ],
+      peekY: 335,
+      pawY: [330, 395]
+    },
+    {
+      id: 'tako_maru',
+      palettes: [
+        { main: '#e86a68', light: '#ff918f', accent: '#fff3d6', cheek: '#ffb3c1', paw: '#d15654' },
+        { main: '#eb8c54', light: '#ffad7d', accent: '#e8f7ee', cheek: '#ffa6b8', paw: '#cf743e' }
+      ],
+      knockFreq: 265,
+      knockPattern: [0.25, 0.40, 0.55, 0.70],
+      shadowY: 395, shadowRx: 112, shadowRy: 115,
+      makeEyes: () => [
+        { ox: -29, oy: -14, r: 32 },
+        { ox: 29, oy: -14, r: 32 }
+      ],
+      peekY: 358,
+      pawY: [350, 415, 475]
+    }
+  ];
+
+  let deck = [];
+  let lastArchetypeId = '';
+
+  function nextFromDeck() {
+    if (deck.length === 0) {
+      deck = ARCHETYPES.slice();
+      for (let i = deck.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = deck[i];
+        deck[i] = deck[j];
+        deck[j] = tmp;
+      }
+      if (deck[deck.length - 1].id === lastArchetypeId && deck.length > 1) {
+        const first = deck[0];
+        deck[0] = deck[deck.length - 1];
+        deck[deck.length - 1] = first;
+      }
+    }
+    const arch = deck.pop();
+    lastArchetypeId = arch.id;
+    const pal = arch.palettes[Math.floor(Math.random() * arch.palettes.length)];
+    const iris = IRIS_COLORS[Math.floor(Math.random() * IRIS_COLORS.length)];
+    const accessory = Math.floor(Math.random() * 3); // 0: mikan, 1: leaf, 2: mini flower
+    const eyes = arch.makeEyes().map((e, idx) => ({
+      ox: e.ox,
+      oy: e.oy,
+      r: e.r,
+      px: 0,
+      py: 0,
+      vx: 0,
+      vy: 0,
+      stiff: 15 + (idx % 3) * 3.2,
+      damp: 0.78 + (idx % 2) * 0.04
+    }));
+    return {
+      arch,
+      pal,
+      iris,
+      accessory,
+      eyes,
+      blinkTimer: 1.8 + Math.random() * 2.5,
+      blinkDur: 0,
+      squish: 0,
+      squishVel: 0,
+      pokeCount: 0
+    };
+  }
+
+  // =========================================================
+  // Game State
+  // =========================================================
+  let visitor = nextFromDeck();
+  let vState = 'awake'; // 'awake' | 'falling' | 'dizzy'
+  let fallTime = 0;
+
+  let slideX = 0;
+  let slideVel = 0;
+  let targetSlideX = 0;
+  let hasPeekedThisVisit = false;
+
+  let fusumaShakeX = 0;
+  let fusumaShakeVel = 0;
+  let roomShakeY = 0;
+
+  // Dizzy & eye tracking state
+  let dizzy = 0;
+  let swirlAngleAccum = 0;
+  let lastSwirlAngle = null;
+  let swirlStepCount = 0;
+  let lookX = DOOR.x + 80;
+  let lookY = 360;
+  let swirlCenterX = DOOR.x + 120;
+  let swirlCenterY = 360;
+  let pointerActive = false;
+
+  // Idle presence & scheduled knocks
+  let idleClock = 2.0;
+  let autoPeekTimer = 0;
+  let knockQueue = [];
+  let pawHoldSoundCooldown = 0;
+
+  // Ambient & feedback particles
+  const particles = [];
+  const motes = [];
+  for (let i = 0; i < 16; i++) {
+    motes.push({
+      x: 50 + Math.random() * 340,
+      y: 140 + Math.random() * 520,
+      r: 1.4 + Math.random() * 2.2,
+      phase: Math.random() * Math.PI * 2,
+      speed: 0.3 + Math.random() * 0.45
+    });
+  }
+
+  let lanternBoost = 0;
+  let bambooRustle = 0;
+
+  function spawnDust(x, y, count = 8, spread = 1) {
+    for (let i = 0; i < count; i++) {
+      if (particles.length > 90) particles.shift();
+      const ang = -Math.PI * (0.1 + Math.random() * 0.8);
+      const spd = (45 + Math.random() * 110) * spread;
+      particles.push({
+        kind: 'dust',
+        x: x + (Math.random() - 0.5) * 34,
+        y: y + (Math.random() - 0.5) * 18,
+        vx: Math.cos(ang) * spd + (Math.random() - 0.5) * 40,
+        vy: Math.sin(ang) * spd * 0.55 - 15,
+        r: 7 + Math.random() * 12,
+        life: 1,
+        decay: 0.85 + Math.random() * 0.5
+      });
+    }
+  }
+
+  function spawnKnockRipple(x, y, color = 'rgba(255, 232, 185, 0.7)') {
+    if (particles.length > 90) particles.shift();
+    particles.push({
+      kind: 'ripple',
+      x, y,
+      r: 8,
+      maxR: 46,
+      color,
+      life: 1,
+      decay: 2.3
+    });
+  }
+
+  function spawnPokeStars(x, y) {
+    for (let i = 0; i < 5; i++) {
+      if (particles.length > 90) particles.shift();
+      const a = (Math.PI * 2 * i) / 5 + Math.random() * 0.5;
+      particles.push({
+        kind: 'star',
+        x, y,
+        vx: Math.cos(a) * (50 + Math.random() * 45),
+        vy: Math.sin(a) * (45 + Math.random() * 40) - 35,
+        r: 6 + Math.random() * 4,
+        rot: Math.random() * Math.PI,
+        life: 1,
+        decay: 1.35
+      });
+    }
+  }
+
+  function resetForNextVisitor() {
+    visitor = nextFromDeck();
+    vState = 'awake';
+    fallTime = 0;
+    dizzy = 0;
+    swirlAngleAccum = 0;
+    lastSwirlAngle = null;
+    hasPeekedThisVisit = false;
+    knockQueue = [];
+    idleClock = 1.5;
+  }
+
+  // =========================================================
+  // Pointer / Touch Controls
+  // =========================================================
+  let activeId = null;
+  let downX = 0;
+  let downY = 0;
+  let prevX = 0;
+  let prevY = 0;
+  let downTime = 0;
+  let totalMove = 0;
+  let maxAbsDy = 0;
+  let dragMode = 'none'; // 'door' | 'swirl' | 'scene'
+  let grabOffset = 0;
+  let lastDragDx = 0;
+
+  function toLogical(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  function isOnFusuma(x, y) {
+    const fx = DOOR.x + slideX;
+    const rightEdge = DOOR.x + DOOR.w + 20;
+    return x >= fx - 28 && x <= rightEdge && y >= DOOR.y - 12 && y <= DOOR.y + DOOR.h + 18;
+  }
+
+  function triggerKnock(x, y) {
+    Sound.knock(360, 0.22);
+    fusumaShakeVel += 85;
+    spawnKnockRipple(x, y, 'rgba(255, 240, 200, 0.65)');
+    idleClock = 0;
+
+    if (vState === 'awake' && knockQueue.length < 5) {
+      const base = visitor.arch.knockFreq;
+      visitor.arch.knockPattern.forEach((delay, idx) => {
+        knockQueue.push({
+          t: delay + idx * 0.02,
+          freq: base * (1 + idx * 0.06),
+          rx: Math.min(DOOR.x + slideX + 85, Math.max(DOOR.x + 55, x + (Math.random() - 0.5) * 50)),
+          ry: Math.min(DOOR.y + DOOR.h - 70, Math.max(DOOR.y + 80, y + (Math.random() - 0.5) * 50))
+        });
+      });
+    }
+  }
+
+  function onPointerDown(e) {
+    if (activeId !== null) return;
+    Sound.ensure();
+    activeId = e.pointerId;
+    if (canvas.setPointerCapture) {
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+    const p = toLogical(e.clientX, e.clientY);
+    downX = prevX = lookX = p.x;
+    downY = prevY = lookY = p.y;
+    swirlCenterX = p.x;
+    swirlCenterY = p.y;
+    lastSwirlAngle = null;
+    downTime = performance.now();
+    totalMove = 0;
+    maxAbsDy = 0;
+    lastDragDx = 0;
+    pointerActive = true;
+    idleClock = 0;
+    autoPeekTimer = 0;
+
+    if (isOnFusuma(p.x, p.y)) {
+      dragMode = 'door';
+      grabOffset = p.x - (DOOR.x + slideX);
+    } else {
+      dragMode = 'swirl';
+    }
+  }
+
+  function onPointerMove(e) {
+    if (e.pointerId !== activeId) return;
+    const p = toLogical(e.clientX, e.clientY);
+    const dx = p.x - prevX;
+    const dy = p.y - prevY;
+    const stepDist = Math.hypot(dx, dy);
+    totalMove += stepDist;
+    maxAbsDy = Math.max(maxAbsDy, Math.abs(p.y - downY));
+    if (Math.abs(dx) > 0.5) lastDragDx = dx;
+
+    lookX = p.x;
+    lookY = p.y;
+    idleClock = 0;
+
+    // If holding the door in peek mode and starting vertical/circular motion, switch smoothly to free eye-swirling
+    if (dragMode === 'door' && vState === 'awake' && slideX >= 65 && maxAbsDy > 56) {
+      dragMode = 'swirl';
+      targetSlideX = DOOR.peekRest;
+    }
+
+    if (dragMode === 'door') {
+      const rawSlide = p.x - DOOR.x - grabOffset;
+      if (vState === 'awake') {
+        if (rawSlide < 0) {
+          // Gentle bounce hint toward the right if pulling left against closed pillar
+          if (slideX < 6 && dx < -3 && pawHoldSoundCooldown <= 0) {
+            fusumaShakeVel += 65;
+            Sound.woodStop(true);
+            pawHoldSoundCooldown = 0.35;
+          }
+          slideX = 0;
+          targetSlideX = 0;
+        } else if (rawSlide <= DOOR.peekLimit) {
+          slideX = rawSlide;
+          targetSlideX = rawSlide;
+        } else {
+          // Soft springy resistance held by creature's paws
+          const over = rawSlide - DOOR.peekLimit;
+          slideX = DOOR.peekLimit + Math.min(38, over * 0.22);
+          targetSlideX = DOOR.peekRest;
+          if (over > 35 && pawHoldSoundCooldown <= 0) {
+            Sound.pawHold();
+            pawHoldSoundCooldown = 0.45;
+          }
+        }
+      } else {
+        // Creature is falling/dizzy: door opens all the way freely!
+        slideX = Math.max(0, Math.min(DOOR.maxOpen, rawSlide));
+        targetSlideX = slideX;
+      }
+    }
+
+    // Swirl detection works anywhere on screen whenever eyes are peeking!
+    if (vState === 'awake' && slideX >= 36) {
+      swirlCenterX += (p.x - swirlCenterX) * 0.11;
+      swirlCenterY += (p.y - swirlCenterY) * 0.11;
+      const rx = p.x - swirlCenterX;
+      const ry = p.y - swirlCenterY;
+      const rad = Math.hypot(rx, ry);
+
+      let gain = 0;
+      if (rad > 16) {
+        const ang = Math.atan2(ry, rx);
+        if (lastSwirlAngle !== null) {
+          let dAng = ang - lastSwirlAngle;
+          while (dAng > Math.PI) dAng -= Math.PI * 2;
+          while (dAng < -Math.PI) dAng += Math.PI * 2;
+          if (Math.abs(dAng) < 1.3) {
+            gain += Math.abs(dAng) * 0.056 * Math.min(1.4, rad / 42);
+            swirlAngleAccum += Math.abs(dAng);
+            if (swirlAngleAccum > 1.65) {
+              swirlAngleAccum = 0;
+              swirlStepCount++;
+              Sound.swirlNote(swirlStepCount, dizzy);
+            }
+          }
+        }
+        lastSwirlAngle = ang;
+      }
+      // Also reward rapid back-and-forth scrubbing for young hands
+      if (stepDist > 14) {
+        gain += Math.min(0.022, stepDist * 0.00038);
+      }
+
+      dizzy = Math.min(1, dizzy + gain);
+      if (dizzy >= 1) {
+        triggerFall();
+      }
+    }
+
+    prevX = p.x;
+    prevY = p.y;
+  }
+
+  function triggerFall() {
+    if (vState !== 'awake') return;
+    vState = 'falling';
+    fallTime = 0;
+    dizzy = 1;
+    hasPeekedThisVisit = true;
+    if (dragMode === 'door') {
+      grabOffset = lookX - (DOOR.x + slideX);
+    }
+  }
+
+  function onPointerUp(e) {
+    if (e.pointerId !== activeId) return;
+    const p = toLogical(e.clientX, e.clientY);
+    const elapsed = performance.now() - downTime;
+    const wasTap = elapsed < 290 && totalMove < 20;
+
+    if (wasTap) {
+      if (isOnFusuma(p.x, p.y)) {
+        // Tapping closed fusuma or fusuma handle/panel
+        if (slideX > DOOR.maxOpen - 40 && vState === 'dizzy') {
+          // Gentle nudge hint that handle slides left
+          targetSlideX = Math.max(0, slideX - 28);
+          Sound.woodStop(true);
+        } else {
+          triggerKnock(p.x, p.y);
+        }
+      } else if (vState === 'dizzy' && slideX > 180 &&
+                 p.x > DOOR.x + 20 && p.x < DOOR.x + slideX - 10 &&
+                 p.y > DOOR.y + 80 && p.y < DOOR.y + DOOR.h) {
+        // Poke the fallen creature!
+        visitor.squishVel = -9.5;
+        visitor.pokeCount++;
+        Sound.squish(0.92 + (visitor.pokeCount % 3) * 0.09);
+        spawnPokeStars(p.x, p.y);
+      } else if (p.x > 940 && p.x < 1100 && p.y > 490 && p.y < 710) {
+        // Tap the warm andon floor lantern
+        lanternBoost = 1.0;
+        Sound.chime(523.25);
+      } else if (p.x > 45 && p.x < 265 && p.y > 130 && p.y < 395) {
+        // Tap the moonlit shoji window
+        bambooRustle = 1.0;
+        Sound.chime(659.25);
+      }
+    } else if (dragMode === 'door') {
+      if (vState === 'awake') {
+        if (slideX < 38 || (lastDragDx < -2.2 && slideX < 115)) {
+          targetSlideX = 0;
+        } else {
+          targetSlideX = DOOR.peekRest;
+        }
+      } else {
+        // When dizzy, snap gently open or closed if near the ends
+        if (slideX < 55 && lastDragDx <= 0) {
+          targetSlideX = 0;
+        } else if (slideX > DOOR.maxOpen - 55 && lastDragDx >= 0) {
+          targetSlideX = DOOR.maxOpen;
+        } else {
+          targetSlideX = slideX;
+        }
+      }
+    }
+
+    activeId = null;
+    pointerActive = false;
+    dragMode = 'none';
+    lastSwirlAngle = null;
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerUp);
+  window.addEventListener('blur', () => {
+    activeId = null;
+    pointerActive = false;
+    dragMode = 'none';
+    Sound.setSlideSpeed(0);
+  });
+
+  // =========================================================
+  // Update Loop
+  // =========================================================
+  let lastTime = performance.now();
+  let worldTime = 0;
+  let dosunPlayed = false;
+
+  function update(dt) {
+    worldTime += dt;
+    if (pawHoldSoundCooldown > 0) pawHoldSoundCooldown -= dt;
+    if (lanternBoost > 0) lanternBoost = Math.max(0, lanternBoost - dt * 1.4);
+    if (bambooRustle > 0) bambooRustle = Math.max(0, bambooRustle - dt * 1.2);
+
+    const prevSlideX = slideX;
+
+    // Fusuma position spring when not actively dragging the door
+    if (dragMode !== 'door') {
+      let goal = targetSlideX;
+      if (autoPeekTimer > 0 && slideX < 30 && vState === 'awake') {
+        goal = 22;
+      }
+      const diff = goal - slideX;
+      slideVel = slideVel * Math.pow(0.0018, dt) + diff * 14 * dt;
+      slideX += slideVel;
+      if (Math.abs(goal - slideX) < 0.6 && Math.abs(slideVel) < 0.4) {
+        if (goal === 0 && prevSlideX >= 0.6) {
+          Sound.woodStop(true);
+        }
+        slideX = goal;
+        slideVel = 0;
+      }
+    }
+
+    slideX = Math.max(0, Math.min(DOOR.maxOpen, slideX));
+    const actualSpeed = Math.abs(slideX - prevSlideX) / Math.max(dt, 0.001);
+    Sound.setSlideSpeed(actualSpeed);
+
+    if (slideX > 65) {
+      hasPeekedThisVisit = true;
+    }
+
+    // Check if door was closed after seeing a visitor -> swap to new visitor!
+    if (hasPeekedThisVisit && slideX <= 1.2 && dragMode !== 'door' && targetSlideX === 0) {
+      resetForNextVisitor();
+    }
+
+    // Fusuma knock rattle physics
+    fusumaShakeX += fusumaShakeVel * dt;
+    fusumaShakeVel -= fusumaShakeX * 420 * dt;
+    fusumaShakeVel *= Math.pow(0.0008, dt);
+
+    if (roomShakeY !== 0) {
+      roomShakeY *= Math.pow(0.0005, dt);
+      if (Math.abs(roomShakeY) < 0.2) roomShakeY = 0;
+    }
+
+    // Scheduled creature reply knocks
+    for (let i = knockQueue.length - 1; i >= 0; i--) {
+      knockQueue[i].t -= dt;
+      if (knockQueue[i].t <= 0) {
+        const k = knockQueue[i];
+        knockQueue.splice(i, 1);
+        Sound.knock(k.freq, 0.20);
+        fusumaShakeVel -= 95;
+        spawnKnockRipple(k.rx, k.ry, 'rgba(255, 205, 155, 0.55)');
+      }
+    }
+
+    // Idle life behind closed fusuma
+    if (!pointerActive && slideX < 3 && vState === 'awake') {
+      idleClock += dt;
+      if (autoPeekTimer > 0) {
+        autoPeekTimer -= dt;
+        if (autoPeekTimer <= 0) {
+          targetSlideX = 0;
+        }
+      } else if (idleClock > 5.8) {
+        idleClock = 0;
+        if (Math.random() < 0.55) {
+          autoPeekTimer = 1.65;
+        } else {
+          fusumaShakeVel -= 60;
+          Sound.knock(visitor.arch.knockFreq, 0.11);
+        }
+      }
+    }
+
+    // Falling sequence ("目が×印になって倒れる -> ドスン！")
+    if (vState === 'falling') {
+      if (fallTime === 0) dosunPlayed = false;
+      fallTime += dt;
+      if (fallTime >= 0.34 && !dosunPlayed) {
+        dosunPlayed = true;
+        Sound.dosun();
+        roomShakeY = 7.5;
+        fusumaShakeVel += 70;
+        spawnDust(DOOR.x + Math.min(slideX + 30, 180), DOOR.y + DOOR.h - 14, 12, 1.25);
+        if (dragMode !== 'door' && targetSlideX < 188) {
+          targetSlideX = 188;
+        }
+      }
+      if (fallTime >= 0.56) {
+        vState = 'dizzy';
+      }
+    } else if (vState === 'awake') {
+      // Gentle dizzy decay when not swirling
+      if (!pointerActive) {
+        dizzy = Math.max(0, dizzy - dt * 0.26);
+      } else {
+        dizzy = Math.max(0, dizzy - dt * 0.06);
+      }
+    }
+
+    // Creature squish bounce (when poked while dizzy)
+    visitor.squish += visitor.squishVel * dt * 4.2;
+    visitor.squishVel -= visitor.squish * 48 * dt;
+    visitor.squishVel *= Math.pow(0.012, dt);
+
+    // Creature blinking & eye pupil tracking physics
+    visitor.blinkTimer -= dt;
+    if (visitor.blinkTimer <= 0) {
+      visitor.blinkDur = 0.14;
+      visitor.blinkTimer = 2.4 + Math.random() * 3.0;
+    }
+    if (visitor.blinkDur > 0) visitor.blinkDur -= dt;
+
+    const gapCenterX = DOOR.x + Math.max(24, Math.min(slideX * 0.52, 82));
+    const baseEyeY = visitor.arch.peekY;
+
+    // Swirl offset lets circular finger motions anywhere on screen spin the pupils full 360 degrees
+    const swirlDx = pointerActive ? (lookX - swirlCenterX) * 2.5 : 0;
+    const swirlDy = pointerActive ? (lookY - swirlCenterY) * 2.5 : 0;
+
+    visitor.eyes.forEach((e, idx) => {
+      const ex = gapCenterX + e.ox;
+      const ey = baseEyeY + e.oy;
+      let tx = 0;
+      let ty = 0;
+      const maxOffset = e.r * 0.43;
+
+      if (pointerActive) {
+        const gx = (lookX - ex) + swirlDx;
+        const gy = (lookY - ey) + swirlDy;
+        const dist = Math.hypot(gx, gy) || 1;
+        const amt = Math.min(maxOffset, dist * 0.18);
+        tx = (gx / dist) * amt;
+        ty = (gy / dist) * amt;
+      } else if (dizzy > 0.15) {
+        const a = worldTime * 9 + idx;
+        tx = Math.cos(a) * maxOffset * 0.7;
+        ty = Math.sin(a) * maxOffset * 0.7;
+      } else {
+        tx = Math.sin(worldTime * 1.1 + idx * 0.6) * maxOffset * 0.28;
+        ty = Math.cos(worldTime * 0.8 + idx * 0.4) * maxOffset * 0.18;
+      }
+
+      e.vx = (e.vx + (tx - e.px) * e.stiff * dt * 4.5) * e.damp;
+      e.vy = (e.vy + (ty - e.py) * e.stiff * dt * 4.5) * e.damp;
+      e.px += e.vx;
+      e.py += e.vy;
+
+      const curD = Math.hypot(e.px, e.py);
+      if (curD > maxOffset) {
+        e.px = (e.px / curD) * maxOffset;
+        e.py = (e.py / curD) * maxOffset;
+      }
+    });
+
+    // Update particles & floating dust motes
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life -= pt.decay * dt;
+      if (pt.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+      if (pt.kind === 'dust') {
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        pt.vx *= 0.94;
+        pt.r += 14 * dt;
+      } else if (pt.kind === 'ripple') {
+        pt.r += (pt.maxR - pt.r) * 7 * dt;
+      } else if (pt.kind === 'star') {
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        pt.vy += 120 * dt;
+        pt.rot += 4 * dt;
+      }
+    }
+
+    motes.forEach((m) => {
+      m.y -= m.speed * 14 * dt;
+      m.x += Math.sin(worldTime * 0.7 + m.phase) * 7 * dt;
+      if (m.y < 130) {
+        m.y = 650;
+        m.x = 50 + Math.random() * 340;
+      }
+    });
+  }
+
+  // =========================================================
+  // Drawing Helpers
+  // =========================================================
+  function smoothstep(edge0, edge1, x) {
+    const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  }
+
+  function drawStarShape(cx, cy, spikes, outerR, innerR, rot = 0) {
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / spikes;
+      const x = cx + Math.cos(a) * r;
+      const y = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  function drawEye(cx, cy, r, irisColor, px, py, isCross, blinkOpen = 1, dizzyAmt = 0) {
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    if (dizzyAmt > 0.2 && !isCross) {
+      const wob = Math.sin(worldTime * 18 + cx) * dizzyAmt * 0.09;
+      ctx.scale(1 + wob, 1 - wob);
+    }
+
+    // Soft outer eye shadow
+    ctx.fillStyle = 'rgba(10, 8, 18, 0.32)';
+    ctx.beginPath();
+    ctx.arc(0, 3, r + 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Warm white eyeball
+    ctx.save();
+    ctx.scale(1, Math.max(0.12, blinkOpen));
+    ctx.fillStyle = '#fffdf7';
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (isCross) {
+      // Comical rounded X mark
+      const xr = r * 0.50;
+      ctx.strokeStyle = '#241c2b';
+      ctx.lineWidth = Math.max(4.5, r * 0.22);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-xr, -xr);
+      ctx.lineTo(xr, xr);
+      ctx.moveTo(xr, -xr);
+      ctx.lineTo(-xr, xr);
+      ctx.stroke();
+    } else {
+      // Colored iris ring + big goofy black pupil
+      const ir = r * 0.58;
+      const pr = r * 0.44;
+      ctx.fillStyle = irisColor;
+      ctx.beginPath();
+      ctx.arc(px, py, ir, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#17131f';
+      ctx.beginPath();
+      ctx.arc(px, py, pr, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Glossy catchlights
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(px - pr * 0.32, py - pr * 0.34, pr * 0.30, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(px + pr * 0.34, py + pr * 0.28, pr * 0.13, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Cute floating troubled eyebrow when getting dizzy
+    if (dizzyAmt > 0.28 && !isCross) {
+      ctx.strokeStyle = 'rgba(255, 248, 232, 0.85)';
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = 'round';
+      const by = -r - 9 + Math.sin(worldTime * 20) * 2.5;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.45, by - 3);
+      ctx.quadraticCurveTo(0, by + 5, r * 0.45, by - 3);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawFluffyBall(cx, cy, rx, ry, fill, bumps = 18) {
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    for (let i = 0; i < bumps; i++) {
+      const a0 = (i / bumps) * Math.PI * 2;
+      const a1 = ((i + 1) / bumps) * Math.PI * 2;
+      const am = (a0 + a1) * 0.5;
+      const x0 = cx + Math.cos(a0) * rx;
+      const y0 = cy + Math.sin(a0) * ry;
+      const xm = cx + Math.cos(am) * (rx + 12);
+      const ym = cy + Math.sin(am) * (ry + 12);
+      const x1 = cx + Math.cos(a1) * rx;
+      const y1 = cy + Math.sin(a1) * ry;
+      if (i === 0) ctx.moveTo(x0, y0);
+      ctx.quadraticCurveTo(xm, ym, x1, y1);
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawHeadAccessory(x, y, type) {
+    ctx.save();
+    ctx.translate(x, y);
+    if (type === 0) {
+      // Tiny mikan (mandarin orange)
+      ctx.fillStyle = '#ff9838';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 17, 13, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#5eb058';
+      ctx.beginPath();
+      ctx.ellipse(2, -12, 7, 3.5, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 1) {
+      // Cute tanuki green leaf
+      ctx.fillStyle = '#6ec26b';
+      ctx.beginPath();
+      ctx.ellipse(0, -3, 19, 10, -0.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#3f873d';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-16, 1);
+      ctx.lineTo(15, -7);
+      ctx.stroke();
+    } else {
+      // Tiny pastel plum flower
+      ctx.fillStyle = '#ffb5cc';
+      for (let i = 0; i < 5; i++) {
+        const a = (i * Math.PI * 2) / 5;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 8, Math.sin(a) * 8, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffe169';
+      ctx.beginPath();
+      ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Drawing the Revealed Fallen Creature (Inside Inner Room)
+  // =========================================================
+  function drawFallenCreature(revealAlpha) {
+    const id = visitor.arch.id;
+    const p = visitor.pal;
+    const cx = DOOR.x + 245;
+    const floorY = DOOR.y + DOOR.h - 48;
+    const sq = visitor.squish;
+    const sx = 1 - sq * 0.035;
+    const sy = 1 + sq * 0.035;
+    const footWiggle = Math.sin(worldTime * 3.8) * 5;
+
+    ctx.save();
+    ctx.globalAlpha = revealAlpha;
+    ctx.translate(cx, floorY);
+    ctx.scale(sx, sy);
+
+    // Soft floor shadow
+    ctx.fillStyle = 'rgba(18, 13, 24, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(0, 14, id === 'long_cat' ? 168 : 135, 22, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (id === 'furball') {
+      drawFluffyBall(0, -88, 112, 98, p.main, 22);
+      ctx.fillStyle = p.light;
+      ctx.beginPath();
+      ctx.ellipse(0, -68, 66, 52, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Cheeks
+      ctx.fillStyle = p.cheek;
+      ctx.globalAlpha = revealAlpha * 0.65;
+      ctx.beginPath();
+      ctx.ellipse(-56, -86, 17, 11, 0, 0, Math.PI * 2);
+      ctx.ellipse(56, -86, 17, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = revealAlpha;
+      // Kicking stubby feet sticking up!
+      ctx.fillStyle = p.paw;
+      ctx.beginPath();
+      ctx.ellipse(-52, 4 + footWiggle, 24, 15, -0.4, 0, Math.PI * 2);
+      ctx.ellipse(52, 4 - footWiggle, 24, 15, 0.4, 0, Math.PI * 2);
+      ctx.fill();
+      // Dizzy X eyes & tiny surprised mouth
+      drawEye(-36, -110, 33, visitor.iris, 0, 0, true);
+      drawEye(36, -108, 30, visitor.iris, 0, 0, true);
+      ctx.fillStyle = '#362338';
+      ctx.beginPath();
+      ctx.ellipse(0, -76, 9, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      drawHeadAccessory(76, -172, visitor.accessory);
+    } else if (id === 'cyclops_puff') {
+      // Tiny wing-ears
+      ctx.fillStyle = p.light;
+      ctx.beginPath();
+      ctx.ellipse(-108, -105 + footWiggle * 0.5, 28, 16, -0.35, 0, Math.PI * 2);
+      ctx.ellipse(108, -105 - footWiggle * 0.5, 28, 16, 0.35, 0, Math.PI * 2);
+      ctx.fill();
+      drawFluffyBall(0, -84, 98, 88, p.main, 16);
+      ctx.fillStyle = p.cheek;
+      ctx.globalAlpha = revealAlpha * 0.65;
+      ctx.beginPath();
+      ctx.ellipse(-58, -72, 16, 10, 0, 0, Math.PI * 2);
+      ctx.ellipse(58, -72, 16, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = revealAlpha;
+      drawEye(0, -98, 48, visitor.iris, 0, 0, true);
+      // Tiny open mouth
+      ctx.fillStyle = '#e0607e';
+      ctx.beginPath();
+      ctx.arc(0, -38, 9, 0, Math.PI * 2);
+      ctx.fill();
+      // Stubby legs
+      ctx.fillStyle = p.paw;
+      ctx.beginPath();
+      ctx.ellipse(-38, 6 - footWiggle, 20, 14, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(38, 6 + footWiggle, 20, 14, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+      drawHeadAccessory(-15, -180, visitor.accessory);
+    } else if (id === 'dango_trio') {
+      // Three tumbled round mochi siblings!
+      const balls = [
+        { x: -82, y: -44, rx: 58, ry: 48, c: p.bot, rot: -0.2 },
+        { x: 76, y: -46, rx: 55, ry: 46, c: p.top, rot: 0.25 },
+        { x: -2, y: -96, rx: 56, ry: 47, c: p.mid, rot: 0.08 }
+      ];
+      balls.forEach((b, i) => {
+        ctx.save();
+        ctx.translate(b.x, b.y + (i === 2 ? Math.sin(worldTime * 3) * 2 : 0));
+        ctx.rotate(b.rot);
+        ctx.fillStyle = b.c;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, b.rx, b.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = p.cheek;
+        ctx.globalAlpha = revealAlpha * 0.6;
+        ctx.beginPath();
+        ctx.ellipse(-30, 8, 10, 6, 0, 0, Math.PI * 2);
+        ctx.ellipse(30, 8, 10, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = revealAlpha;
+        drawEye(-18, -6, 17, visitor.iris, 0, 0, true);
+        drawEye(18, -6, 17, visitor.iris, 0, 0, true);
+        ctx.restore();
+      });
+    } else if (id === 'pudding_tri') {
+      // Star antenna
+      ctx.strokeStyle = p.main;
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(0, -155);
+      ctx.quadraticCurveTo(22, -195, 36, -186 + footWiggle);
+      ctx.stroke();
+      ctx.fillStyle = '#fff07c';
+      drawStarShape(38, -186 + footWiggle, 5, 14, 7, worldTime);
+      ctx.fill();
+
+      // Plump pudding dome body
+      ctx.fillStyle = p.main;
+      ctx.beginPath();
+      ctx.moveTo(-112, -8);
+      ctx.quadraticCurveTo(-102, -162, 0, -162);
+      ctx.quadraticCurveTo(102, -162, 112, -8);
+      ctx.quadraticCurveTo(0, 16, -112, -8);
+      ctx.closePath();
+      ctx.fill();
+
+      // Caramel / sauce beret
+      ctx.fillStyle = p.top;
+      ctx.beginPath();
+      ctx.ellipse(4, -142, 68, 24, 0.08, 0, Math.PI * 2);
+      ctx.fill();
+      // Cherry on top
+      ctx.fillStyle = '#e63b52';
+      ctx.beginPath();
+      ctx.arc(10, -164, 13, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawEye(-44, -82, 23, visitor.iris, 0, 0, true);
+      drawEye(0, -94, 26, visitor.iris, 0, 0, true);
+      drawEye(44, -82, 23, visitor.iris, 0, 0, true);
+      ctx.strokeStyle = '#5c3822';
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(0, -50, 12, 0.1, Math.PI - 0.1);
+      ctx.stroke();
+    } else if (id === 'piggyback_duo') {
+      // Big sleepy cushion buddy on bottom
+      ctx.fillStyle = p.main;
+      ctx.beginPath();
+      ctx.ellipse(0, -56, 122, 68, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = p.light;
+      ctx.beginPath();
+      ctx.ellipse(0, -38, 72, 38, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Bear ears
+      ctx.fillStyle = p.main;
+      ctx.beginPath();
+      ctx.arc(-82, -104, 22, 0, Math.PI * 2);
+      ctx.arc(82, -104, 22, 0, Math.PI * 2);
+      ctx.fill();
+      drawEye(-36, -68, 28, visitor.iris, 0, 0, true);
+      drawEye(36, -68, 28, visitor.iris, 0, 0, true);
+
+      // Tiny round buddy tumbled on top!
+      ctx.save();
+      ctx.translate(14, -142);
+      ctx.rotate(0.22);
+      drawFluffyBall(0, 0, 46, 42, p.sub, 14);
+      drawEye(-16, -4, 16, visitor.iris, 0, 0, true);
+      drawEye(16, -4, 16, visitor.iris, 0, 0, true);
+      ctx.restore();
+    } else if (id === 'cloud_fluff') {
+      // Little red zabuton cushion underneath
+      ctx.fillStyle = '#c94a4a';
+      ctx.beginPath();
+      ctx.roundRect(-115, -18, 230, 30, 14);
+      ctx.fill();
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(-112, -4, 7, 0, Math.PI * 2);
+      ctx.arc(112, -4, 7, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Fluffy cloud creature plopped onto the zabuton
+      drawFluffyBall(0, -76, 104, 72, p.main, 14);
+      ctx.fillStyle = p.accent;
+      ctx.beginPath();
+      ctx.moveTo(-10, -145);
+      ctx.lineTo(4, -176);
+      ctx.lineTo(16, -143);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = p.cheek;
+      ctx.globalAlpha = revealAlpha * 0.7;
+      ctx.beginPath();
+      ctx.ellipse(-52, -64, 15, 9, 0, 0, Math.PI * 2);
+      ctx.ellipse(52, -64, 15, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = revealAlpha;
+      drawEye(-30, -82, 27, visitor.iris, 0, 0, true);
+      drawEye(30, -82, 26, visitor.iris, 0, 0, true);
+    } else if (id === 'long_cat') {
+      // Lazily wagging tail
+      ctx.strokeStyle = p.spot;
+      ctx.lineWidth = 20;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(130, -34);
+      ctx.quadraticCurveTo(175, -65 + footWiggle * 3, 156, -108);
+      ctx.stroke();
+
+      // Long stretched sausage-mochi cat lying belly-up!
+      ctx.fillStyle = p.main;
+      ctx.beginPath();
+      ctx.roundRect(-152, -86, 294, 88, 44);
+      ctx.fill();
+      // Cat ears on left head end
+      ctx.beginPath();
+      ctx.moveTo(-136, -74);
+      ctx.lineTo(-148, -118);
+      ctx.lineTo(-106, -84);
+      ctx.moveTo(-78, -84);
+      ctx.lineTo(-56, -118);
+      ctx.lineTo(-50, -76);
+      ctx.fill();
+      // Soft tummy patch
+      ctx.fillStyle = p.light;
+      ctx.beginPath();
+      ctx.ellipse(26, -34, 86, 28, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Four tiny paws up in the air
+      ctx.fillStyle = p.paw;
+      [-20, 20, 74, 108].forEach((px, i) => {
+        ctx.beginPath();
+        ctx.ellipse(px, -84 + (i % 2 ? footWiggle : -footWiggle) * 0.6, 13, 18, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      drawEye(-116, -46, 24, visitor.iris, 0, 0, true);
+      drawEye(-66, -46, 24, visitor.iris, 0, 0, true);
+    } else if (id === 'tako_maru') {
+      // Wiggling stubby octopus legs
+      ctx.fillStyle = p.paw;
+      for (let i = 0; i < 6; i++) {
+        const lx = -105 + i * 42;
+        const ly = -12 + Math.sin(worldTime * 4.5 + i) * 6;
+        ctx.beginPath();
+        ctx.ellipse(lx, ly, 22, 14, (i - 2.5) * 0.18, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Round coral dome head tipped slightly
+      ctx.fillStyle = p.main;
+      ctx.beginPath();
+      ctx.arc(0, -82, 92, 0, Math.PI * 2);
+      ctx.fill();
+      // Cute twisted headband
+      ctx.strokeStyle = p.accent;
+      ctx.lineWidth = 11;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(0, -82, 86, -Math.PI * 0.78, -Math.PI * 0.22);
+      ctx.stroke();
+      // Funny cute round octopus snout
+      ctx.fillStyle = p.light;
+      ctx.beginPath();
+      ctx.arc(0, -52, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#7a2525';
+      ctx.beginPath();
+      ctx.arc(0, -52, 8, 0, Math.PI * 2);
+      ctx.fill();
+      drawEye(-34, -96, 29, visitor.iris, 0, 0, true);
+      drawEye(34, -96, 29, visitor.iris, 0, 0, true);
+    }
+
+    // Orbiting pastel dizzy stars above fallen creature!
+    for (let i = 0; i < 4; i++) {
+      const a = worldTime * 2.4 + (i * Math.PI) / 2;
+      const sxPos = Math.cos(a) * 86;
+      const syPos = -188 + Math.sin(a) * 18;
+      const sc = 0.8 + Math.sin(a) * 0.22;
+      ctx.fillStyle = i % 2 === 0 ? '#ffe46b' : '#ffb8d2';
+      drawStarShape(sxPos, syPos, 5, 13 * sc, 6 * sc, worldTime * 2 + i);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Scene Rendering
+  // =========================================================
+  function render() {
+    const vw = canvas.width / dpr;
+    const vh = canvas.height / dpr;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Fill outer overscan seamlessly with night room tones
+    ctx.fillStyle = '#1b1822';
+    ctx.fillRect(0, 0, vw, vh);
+
+    ctx.translate(viewOffsetX, viewOffsetY + roomShakeY);
+    ctx.scale(viewScale, viewScale);
+
+    const flame = 0.86 + Math.sin(worldTime * 3.4) * 0.08 + Math.sin(worldTime * 8.1) * 0.05 + lanternBoost * 0.25;
+
+    // 1. Back plaster wall (砂壁) & ceiling/floor overscan
+    const wallGrad = ctx.createLinearGradient(0, 60, W, 620);
+    wallGrad.addColorStop(0, '#232738');
+    wallGrad.addColorStop(0.5, '#2b2530');
+    wallGrad.addColorStop(1, '#3b2c27');
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(-300, -200, W + 600, 810);
+
+    // Upper ceiling trim
+    ctx.fillStyle = '#241914';
+    ctx.fillRect(-300, -200, W + 600, 268);
+    ctx.fillStyle = '#3d2a1f';
+    ctx.fillRect(-300, 62, W + 600, 14);
+
+    // 2. Tatami floor (夜の畳)
+    const tatamiGrad = ctx.createLinearGradient(0, 600, W, H + 120);
+    tatamiGrad.addColorStop(0, '#2a3329');
+    tatamiGrad.addColorStop(0.55, '#333b2c');
+    tatamiGrad.addColorStop(1, '#3d3c28');
+    ctx.fillStyle = tatamiGrad;
+    ctx.fillRect(-300, 600, W + 600, 420);
+
+    // Subtle woven rush lines (い草の目)
+    ctx.strokeStyle = 'rgba(20, 25, 18, 0.26)';
+    ctx.lineWidth = 1.5;
+    for (let y = 608; y < H + 140; y += 9) {
+      ctx.beginPath();
+      ctx.moveTo(-300, y);
+      ctx.lineTo(W + 300, y);
+      ctx.stroke();
+    }
+
+    // Tatami patterned cloth borders (畳縁)
+    ctx.fillStyle = '#1d2938';
+    ctx.beginPath();
+    ctx.moveTo(295, 600);
+    ctx.lineTo(311, 600);
+    ctx.lineTo(185, H + 160);
+    ctx.lineTo(164, H + 160);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(869, 600);
+    ctx.lineTo(885, 600);
+    ctx.lineTo(1016, H + 160);
+    ctx.lineTo(995, H + 160);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillRect(-300, 708, W + 600, 12);
+
+    // 3. Left Shoji Window & Moonlight (月明かりが障子に映る)
+    drawShojiWindow();
+
+    // Diagonal moonlight pool across left tatami
+    ctx.save();
+    const moonPool = ctx.createLinearGradient(70, 400, 420, 790);
+    moonPool.addColorStop(0, 'rgba(170, 205, 255, 0.14)');
+    moonPool.addColorStop(1, 'rgba(170, 205, 255, 0.0)');
+    ctx.fillStyle = moonPool;
+    ctx.beginPath();
+    ctx.moveTo(58, 392);
+    ctx.lineTo(256, 392);
+    ctx.lineTo(470, 820);
+    ctx.lineTo(110, 820);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // 4. Central Fusuma Doorway Interior (ふすまのむこう)
+    drawDoorwayInterior(flame);
+
+    // 5. Sliding Fusuma Door & Wooden Frame (敷居・鴨居・柱)
+    drawFusumaAndFrame(flame);
+
+    // 6. Right-side Small Flower Vase & Warm Flickering Andon (行灯)
+    drawAndonAndCorner(flame);
+
+    // 7. Floating Moon Dust Motes & Interactive Particles
+    drawParticles();
+
+    ctx.restore();
+  }
+
+  function drawShojiWindow() {
+    const wx = 56;
+    const wy = 142;
+    const ww = 200;
+    const wh = 248;
+
+    // Wooden outer window frame
+    ctx.fillStyle = '#332319';
+    ctx.fillRect(wx - 10, wy - 10, ww + 20, wh + 20);
+
+    // Moonlit shoji paper
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(wx, wy, ww, wh);
+    ctx.clip();
+
+    const skyG = ctx.createRadialGradient(wx + 130, wy + 78, 12, wx + 115, wy + 100, 185);
+    skyG.addColorStop(0, '#eef6ff');
+    skyG.addColorStop(0.32, '#bdd4f2');
+    skyG.addColorStop(1, '#6f87ab');
+    ctx.fillStyle = skyG;
+    ctx.fillRect(wx, wy, ww, wh);
+
+    // Soft full moon glow behind paper
+    ctx.fillStyle = 'rgba(255, 253, 236, 0.72)';
+    ctx.beginPath();
+    ctx.arc(wx + 132, wy + 76, 34, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Slowly drifting cloud bands
+    const cloudShift = Math.sin(worldTime * 0.25) * 22;
+    ctx.fillStyle = 'rgba(120, 145, 182, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(wx + 105 + cloudShift, wy + 96, 72, 13, 0, 0, Math.PI * 2);
+    ctx.ellipse(wx + 145 - cloudShift * 0.7, wy + 62, 54, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Swaying bamboo leaf silhouettes (笹の影)
+    const sway = Math.sin(worldTime * 1.35) * 7 + Math.sin(worldTime * 3.1) * 2.5 +
+                 Math.sin(worldTime * 14) * bambooRustle * 9;
+    ctx.strokeStyle = 'rgba(62, 80, 108, 0.45)';
+    ctx.fillStyle = 'rgba(62, 80, 108, 0.42)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(wx + 24, wy + wh + 10);
+    ctx.quadraticCurveTo(wx + 48 + sway * 0.5, wy + 130, wx + 76 + sway, wy + 22);
+    ctx.stroke();
+
+    const leaves = [
+      { x: 54, y: 155, a: -0.45 },
+      { x: 64, y: 142, a: 0.35 },
+      { x: 66, y: 102, a: -0.55 },
+      { x: 78, y: 92, a: 0.4 },
+      { x: 76, y: 56, a: 0.25 }
+    ];
+    leaves.forEach((lf, i) => {
+      ctx.save();
+      ctx.translate(wx + lf.x + sway * (0.5 + i * 0.12), wy + lf.y);
+      ctx.rotate(lf.a + sway * 0.015);
+      ctx.beginPath();
+      ctx.ellipse(16, 0, 20, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    ctx.restore();
+
+    // Wooden shoji lattice (組子)
+    ctx.strokeStyle = '#3b281d';
+    ctx.lineWidth = 4;
+    for (let i = 1; i < 4; i++) {
+      const lx = wx + (ww / 4) * i;
+      ctx.beginPath();
+      ctx.moveTo(lx, wy);
+      ctx.lineTo(lx, wy + wh);
+      ctx.stroke();
+    }
+    for (let j = 1; j < 5; j++) {
+      const ly = wy + (wh / 5) * j;
+      ctx.beginPath();
+      ctx.moveTo(wx, ly);
+      ctx.lineTo(wx + ww, ly);
+      ctx.stroke();
+    }
+  }
+
+  function drawDoorwayInterior(flame) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(DOOR.x, DOOR.y, DOOR.w, DOOR.h);
+    ctx.clip();
+
+    // Deep velvet-indigo darkness when only cracked open
+    ctx.fillStyle = '#0d0c16';
+    ctx.fillRect(DOOR.x, DOOR.y, DOOR.w, DOOR.h);
+
+    // Light spills into inner room only when fusuma slides wide open!
+    const lightReveal = vState === 'awake' ? 0 : smoothstep(178, 340, slideX);
+
+    if (lightReveal > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = lightReveal;
+      // Warm inner room backdrop
+      const inWall = ctx.createLinearGradient(DOOR.x, DOOR.y, DOOR.x + DOOR.w, DOOR.y + DOOR.h);
+      inWall.addColorStop(0, '#363147');
+      inWall.addColorStop(1, '#4a3832');
+      ctx.fillStyle = inWall;
+      ctx.fillRect(DOOR.x, DOOR.y, DOOR.w, DOOR.h - 95);
+
+      // Decorative golden folding screen (屏風) silhouette in background
+      ctx.fillStyle = '#6e573b';
+      ctx.fillRect(DOOR.x + 85, DOOR.y + 95, 340, 255);
+      ctx.fillStyle = '#baa06a';
+      ctx.fillRect(DOOR.x + 95, DOOR.y + 105, 152, 235);
+      ctx.fillRect(DOOR.x + 258, DOOR.y + 105, 157, 235);
+      // Soft decorative painted cloud arcs on screen (no text)
+      ctx.fillStyle = 'rgba(255, 240, 198, 0.35)';
+      ctx.beginPath();
+      ctx.arc(DOOR.x + 170, DOOR.y + 175, 34, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Inner tatami floor
+      ctx.fillStyle = '#47523a';
+      ctx.fillRect(DOOR.x, DOOR.y + DOOR.h - 95, DOOR.w, 95);
+      ctx.fillStyle = '#263342';
+      ctx.fillRect(DOOR.x, DOOR.y + DOOR.h - 95, DOOR.w, 7);
+
+      // Warm andon light wash
+      ctx.fillStyle = `rgba(255, 195, 115, ${0.12 * flame})`;
+      ctx.fillRect(DOOR.x, DOOR.y, DOOR.w, DOOR.h);
+      ctx.restore();
+    }
+
+    // Draw full revealed fallen creature when light spills in
+    if (vState !== 'awake' && lightReveal > 0.02) {
+      drawFallenCreature(lightReveal);
+    }
+
+    // Draw dark-gap peeking silhouette & big tracking eyes (fades out as full body illuminates)
+    const peekAlpha = 1 - lightReveal;
+    if (peekAlpha > 0.02 && slideX > 3) {
+      ctx.save();
+      ctx.globalAlpha = peekAlpha;
+
+      const gapCenterX = DOOR.x + Math.max(24, Math.min(slideX * 0.52, 82));
+      let dropY = 0;
+      let tilt = 0;
+      if (vState === 'falling') {
+        const t = Math.max(0, (fallTime - 0.20) / 0.32);
+        const ease = Math.min(1, t * t);
+        dropY = ease * 135;
+        tilt = ease * 0.25;
+      } else if (vState === 'dizzy') {
+        dropY = 135;
+        tilt = 0.25;
+      }
+
+      const wobX = vState === 'awake' ? Math.sin(worldTime * 15) * dizzy * 7 : 0;
+      const breathY = vState === 'awake' ? Math.sin(worldTime * 2.3) * 3.5 : 0;
+
+      ctx.translate(gapCenterX + wobX, visitor.arch.peekY + breathY + dropY);
+      ctx.rotate(tilt);
+
+      // Soft dark fuzzy silhouette in the gap
+      ctx.fillStyle = '#181526';
+      ctx.beginPath();
+      ctx.ellipse(10, 18, visitor.arch.shadowRx * 0.85, visitor.arch.shadowRy * 0.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Swirling dizzy sweat/star droplets when getting wobbly
+      if (vState === 'awake' && dizzy > 0.32) {
+        for (let i = 0; i < 2; i++) {
+          const da = worldTime * 7 + i * Math.PI;
+          ctx.fillStyle = 'rgba(255, 232, 140, 0.8)';
+          drawStarShape(Math.cos(da) * 68, -68 + Math.sin(da) * 14, 4, 8, 4, da);
+          ctx.fill();
+        }
+      }
+
+      // Orbiting stars visible inside the dark crack right after falling!
+      if (vState === 'dizzy' || (vState === 'falling' && fallTime > 0.34)) {
+        for (let i = 0; i < 3; i++) {
+          const a = worldTime * 2.6 + (i * Math.PI * 2) / 3;
+          ctx.fillStyle = '#ffe46b';
+          drawStarShape(Math.cos(a) * 52, -58 + Math.sin(a) * 12, 5, 10, 5, worldTime * 2);
+          ctx.fill();
+        }
+      }
+
+      // Big goofy round eyes (turn into X marks upon falling!)
+      const isCross = vState !== 'awake';
+      const blinkOpen = (!isCross && visitor.blinkDur > 0) ? 0.12 : 1;
+      visitor.eyes.forEach((e) => {
+        drawEye(e.ox, e.oy, e.r, visitor.iris, e.px, e.py, isCross, blinkOpen, dizzy);
+      });
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawFusumaAndFrame(flame) {
+    // Upper Kamoi & Lower Shikii wooden rails (鴨居・敷居)
+    ctx.fillStyle = '#4a3222';
+    ctx.fillRect(DOOR.x - 18, DOOR.y - 16, DOOR.w + 36, 18);
+    ctx.fillRect(DOOR.x - 18, DOOR.y + DOOR.h - 2, DOOR.w + 36, 16);
+    ctx.strokeStyle = '#291a11';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(DOOR.x - 10, DOOR.y + DOOR.h + 5);
+    ctx.lineTo(DOOR.x + DOOR.w + 10, DOOR.y + DOOR.h + 5);
+    ctx.stroke();
+
+    // Sliding Fusuma Panel (clipped cleanly so right edge slides into right pocket 戸袋)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(DOOR.x, DOOR.y, DOOR.w, DOOR.h);
+    ctx.clip();
+
+    const fx = DOOR.x + slideX + fusumaShakeX;
+    const fy = DOOR.y;
+    const fw = DOOR.w;
+    const fh = DOOR.h;
+
+    // Drop shadow cast by fusuma onto inner room gap
+    if (slideX > 1) {
+      const shG = ctx.createLinearGradient(fx - 26, 0, fx, 0);
+      shG.addColorStop(0, 'rgba(0,0,0,0)');
+      shG.addColorStop(1, 'rgba(0,0,0,0.55)');
+      ctx.fillStyle = shG;
+      ctx.fillRect(fx - 26, fy, 26, fh);
+    }
+
+    // Warm Japanese Washi paper surface
+    const paperG = ctx.createLinearGradient(fx, fy, fx + fw, fy + fh);
+    paperG.addColorStop(0, '#cfc6b4');
+    paperG.addColorStop(0.55, '#dcd2bd');
+    paperG.addColorStop(1, '#e8d7b7');
+    ctx.fillStyle = paperG;
+    ctx.fillRect(fx, fy, fw, fh);
+
+    // Subtle Nihonga distant hills & mist waves painted on lower fusuma (text-free)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(fx + 14, fy + 14, fw - 28, fh - 28);
+    ctx.clip();
+
+    ctx.fillStyle = 'rgba(138, 132, 118, 0.22)';
+    ctx.beginPath();
+    ctx.moveTo(fx, fy + fh);
+    ctx.quadraticCurveTo(fx + 150, fy + fh - 155, fx + 320, fy + fh - 85);
+    ctx.quadraticCurveTo(fx + 435, fy + fh - 130, fx + fw, fy + fh - 65);
+    ctx.lineTo(fx + fw, fy + fh);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(184, 158, 112, 0.20)';
+    ctx.beginPath();
+    ctx.ellipse(fx + 350, fy + fh - 165, 135, 16, 0, 0, Math.PI * 2);
+    ctx.ellipse(fx + 165, fy + fh - 210, 105, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle breathing silhouette hint behind the fusuma when closed ("何かがいる気配")
+    if (slideX < 35) {
+      const fade = 1 - slideX / 35;
+      const pulse = 1 + Math.sin(worldTime * 2.1) * 0.035;
+      const sx = DOOR.x + 250 + Math.sin(worldTime * 0.9) * 8;
+      const sy = visitor.arch.shadowY;
+      const silG = ctx.createRadialGradient(
+        sx, sy, 12,
+        sx, sy, Math.max(visitor.arch.shadowRx, visitor.arch.shadowRy) * 1.25 * pulse
+      );
+      silG.addColorStop(0, `rgba(48, 42, 58, ${0.15 * fade})`);
+      silG.addColorStop(0.65, `rgba(48, 42, 58, ${0.07 * fade})`);
+      silG.addColorStop(1, 'rgba(48, 42, 58, 0)');
+      ctx.fillStyle = silG;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(visitor.arch.shadowRx / 110, visitor.arch.shadowRy / 110);
+      ctx.beginPath();
+      ctx.arc(0, 0, 135 * pulse, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // Warm golden wash from right-side Andon lantern
+    const andonWash = ctx.createLinearGradient(fx + fw * 0.3, fy + fh * 0.3, fx + fw, fy + fh);
+    andonWash.addColorStop(0, 'rgba(255, 185, 95, 0)');
+    andonWash.addColorStop(1, `rgba(255, 175, 82, ${0.16 * flame})`);
+    ctx.fillStyle = andonWash;
+    ctx.fillRect(fx, fy, fw, fh);
+
+    // Black lacquer fusuma frame border (黒縁)
+    ctx.strokeStyle = '#211b1b';
+    ctx.lineWidth = 15;
+    ctx.strokeRect(fx + 7.5, fy + 7.5, fw - 15, fh - 15);
+    ctx.strokeStyle = '#6e5539';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(fx + 15, fy + 15, fw - 30, fh - 30);
+
+    // Recessed round Hikite handle (引き手) on the left side of the fusuma
+    const hx = fx + 52;
+    const hy = fy + fh * 0.52;
+    ctx.fillStyle = '#261e1c';
+    ctx.beginPath();
+    ctx.arc(hx, hy, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#8f724c';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Tiny crescent moon inlay inside hikite (no text)
+    ctx.fillStyle = '#c9a66b';
+    ctx.beginPath();
+    ctx.arc(hx - 2, hy, 8, 0.4, Math.PI * 2 - 0.4);
+    ctx.arc(hx + 2, hy - 1, 6.5, Math.PI * 2 - 0.5, 0.5, true);
+    ctx.closePath();
+    ctx.fill();
+
+    // Little creature paws holding the fusuma edge while awake and peeking!
+    if (vState === 'awake' && slideX > 88) {
+      const pawPop = smoothstep(88, 128, slideX);
+      const pawColor = visitor.pal.paw || '#7a68a6';
+      visitor.arch.pawY.forEach((py, idx) => {
+        const jiggle = dizzy > 0.3 ? Math.sin(worldTime * 22 + idx) * 2.5 : 0;
+        ctx.fillStyle = pawColor;
+        ctx.beginPath();
+        ctx.ellipse(fx + 4 * pawPop, py + jiggle, 15 * pawPop, 12, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(20, 14, 24, 0.35)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      });
+    }
+
+    ctx.restore();
+
+    // Left & Right Vertical Cedar Pillars (柱)
+    const drawPillar = (px) => {
+      const pg = ctx.createLinearGradient(px, 0, px + 24, 0);
+      pg.addColorStop(0, '#362317');
+      pg.addColorStop(0.45, '#523624');
+      pg.addColorStop(1, '#2b1b12');
+      ctx.fillStyle = pg;
+      ctx.fillRect(px, 68, 24, 546);
+    };
+    drawPillar(DOOR.x - 22);
+    drawPillar(DOOR.x + DOOR.w - 2);
+  }
+
+  function drawAndonAndCorner(flame) {
+    // Small ceramic flower vase on right tatami near wall
+    const vx = 930;
+    const vy = 592;
+    ctx.strokeStyle = '#58824d';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    const budSway = Math.sin(worldTime * 1.4) * 2.5;
+    ctx.beginPath();
+    ctx.moveTo(vx, vy - 22);
+    ctx.quadraticCurveTo(vx + 8, vy - 48, vx + 14 + budSway, vy - 64);
+    ctx.stroke();
+    ctx.fillStyle = '#f2b857';
+    ctx.beginPath();
+    ctx.arc(vx + 15 + budSway, vy - 66, 8.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#4e6b78';
+    ctx.beginPath();
+    ctx.ellipse(vx, vy - 10, 16, 18, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Traditional wooden Andon floor lantern (行灯)
+    const ax = 1018;
+    const ay = 648;
+
+    // Breathing warm amber glow across room
+    const glowR = 320 * flame;
+    const glow = ctx.createRadialGradient(ax, ay - 62, 12, ax, ay - 62, glowR);
+    glow.addColorStop(0, `rgba(255, 198, 105, ${0.42 * flame})`);
+    glow.addColorStop(0.4, `rgba(255, 160, 72, ${0.16 * flame})`);
+    glow.addColorStop(1, 'rgba(255, 140, 55, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(ax, ay - 62, glowR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Shadow under andon
+    ctx.fillStyle = 'rgba(12, 10, 8, 0.45)';
+    ctx.beginPath();
+    ctx.ellipse(ax, ay + 24, 54, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Glowing paper shade
+    const shadeG = ctx.createRadialGradient(
+      ax + Math.sin(worldTime * 5.2) * 2.5,
+      ay - 55,
+      6,
+      ax,
+      ay - 65,
+      78
+    );
+    shadeG.addColorStop(0, '#fff7d6');
+    shadeG.addColorStop(0.45, '#ffc970');
+    shadeG.addColorStop(1, '#d98a3c');
+    ctx.fillStyle = shadeG;
+    ctx.fillRect(ax - 38, ay - 122, 76, 118);
+
+    // Dancing flame core inside shade
+    const fxOff = Math.sin(worldTime * 6.5) * 2.2;
+    const fyScale = 0.9 + Math.sin(worldTime * 9.2) * 0.14 + lanternBoost * 0.25;
+    ctx.fillStyle = 'rgba(255, 252, 232, 0.85)';
+    ctx.beginPath();
+    ctx.ellipse(ax + fxOff, ay - 52, 8, 16 * fyScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Wooden frame bars of the andon
+    ctx.strokeStyle = '#2e1d13';
+    ctx.lineWidth = 5;
+    ctx.strokeRect(ax - 38, ay - 122, 76, 118);
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(ax - 38, ay - 82);
+    ctx.lineTo(ax + 38, ay - 82);
+    ctx.moveTo(ax - 38, ay - 42);
+    ctx.lineTo(ax + 38, ay - 42);
+    // Top handle & base stand
+    ctx.moveTo(ax - 44, ay - 122);
+    ctx.lineTo(ax + 44, ay - 122);
+    ctx.moveTo(ax - 22, ay - 122);
+    ctx.quadraticCurveTo(ax, ay - 140, ax + 22, ay - 122);
+    ctx.stroke();
+
+    ctx.fillStyle = '#2e1d13';
+    ctx.fillRect(ax - 45, ay - 4, 90, 10);
+    ctx.fillRect(ax - 38, ay + 6, 10, 16);
+    ctx.fillRect(ax + 28, ay + 6, 10, 16);
+
+    // Tiny lazy moth / warm light mote orbiting near the lantern
+    const ma = worldTime * 1.6;
+    const mx = ax + Math.cos(ma) * 58;
+    const my = ay - 108 + Math.sin(ma * 2.1) * 16;
+    ctx.fillStyle = 'rgba(255, 236, 180, 0.75)';
+    ctx.beginPath();
+    ctx.arc(mx, my, 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawParticles() {
+    // Moonbeam floating dust motes
+    motes.forEach((m) => {
+      const alpha = 0.22 + Math.sin(worldTime * 1.8 + m.phase) * 0.14;
+      ctx.fillStyle = `rgba(210, 230, 255, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Interactive particles (dust puffs, knock ripples, poke stars)
+    particles.forEach((pt) => {
+      ctx.save();
+      if (pt.kind === 'dust') {
+        ctx.fillStyle = `rgba(235, 224, 202, ${pt.life * 0.55})`;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pt.kind === 'ripple') {
+        ctx.globalAlpha = pt.life;
+        ctx.strokeStyle = pt.color;
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (pt.kind === 'star') {
+        ctx.globalAlpha = pt.life;
+        ctx.fillStyle = '#ffe570';
+        drawStarShape(pt.x, pt.y, 5, pt.r, pt.r * 0.48, pt.rot);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  // =========================================================
+  // Main Animation Frame
+  // =========================================================
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
