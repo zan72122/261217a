@@ -1,0 +1,3196 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>まんなか泥棒</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #243342;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================
+  // 1. キャンバスと論理座標セットアップ (iPad横画面 1180x820 基準)
+  // =========================================================
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const LW = 1180;
+  const LH = 820;
+  let dpr = 1;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    canvas.width = Math.floor(vw * dpr);
+    canvas.height = Math.floor(vh * dpr);
+    viewScale = Math.min(vw / LW, vh / LH);
+    viewOffsetX = (vw - LW * viewScale) * 0.5;
+    viewOffsetY = (vh - LH * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 100));
+  resize();
+
+  function screenToWorld(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // iPadジェスチャ・長押しメニュー防止
+  ['contextmenu', 'selectstart', 'gesturestart', 'gesturechange'].forEach(ev => {
+    window.addEventListener(ev, e => e.preventDefault(), { passive: false });
+  });
+
+  // =========================================================
+  // 2. WebAudio 優しいサウンドシンセサイザー
+  // =========================================================
+  class GentleAudio {
+    constructor() {
+      this.ctx = null;
+      this.master = null;
+      this.noiseBuf = null;
+      this.lastTearTime = 0;
+      this.lastMayoTime = 0;
+      this.scaleNotes = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5]; // C5ペンタトニック
+      this.noteIdx = 0;
+    }
+
+    init() {
+      if (this.ctx) {
+        if (this.ctx.state === 'suspended') this.ctx.resume();
+        return;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+
+      const comp = this.ctx.createDynamicsCompressor();
+      comp.threshold.value = -18;
+      comp.knee.value = 20;
+      comp.ratio.value = 6;
+      comp.attack.value = 0.01;
+      comp.release.value = 0.2;
+
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.32;
+      this.master.connect(comp);
+      comp.connect(this.ctx.destination);
+
+      // 柔らかいノイズバッファ生成
+      const len = this.ctx.sampleRate * 1.5;
+      this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = this.noiseBuf.getChannelData(0);
+      let last = 0;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        last = (last + 0.08 * white) / 1.08;
+        data[i] = last * 2.2;
+      }
+    }
+
+    playTear() {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastTearTime < 0.065) return;
+      this.lastTearTime = now;
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+      src.playbackRate.value = 0.85 + Math.random() * 0.35;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 650 + Math.random() * 350;
+      filter.Q.value = 1.4;
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.09, now + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(this.master);
+      src.start(now, Math.random() * 0.8, 0.09);
+    }
+
+    playPop(isGolden = false, sizeFactor = 1) {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const freq = this.scaleNotes[this.noteIdx % this.scaleNotes.length] * (sizeFactor > 1.2 ? 0.85 : 1);
+      this.noteIdx++;
+
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq * 0.78, now);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.12, now + 0.08);
+      osc.frequency.exponentialRampToValueAtTime(freq, now + 0.19);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.24, now + 0.018);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.3);
+
+      if (isGolden) {
+        [1, 1.25, 1.5].forEach((mult, idx) => {
+          const b = this.ctx.createOscillator();
+          b.type = 'triangle';
+          const t = now + idx * 0.055;
+          b.frequency.setValueAtTime(659.25 * mult, t);
+          const bg = this.ctx.createGain();
+          bg.gain.setValueAtTime(0.001, t);
+          bg.gain.linearRampToValueAtTime(0.11, t + 0.02);
+          bg.gain.exponentialRampToValueAtTime(0.001, t + 0.38);
+          b.connect(bg);
+          bg.connect(this.master);
+          b.start(t);
+          b.stop(t + 0.4);
+        });
+      }
+    }
+
+    playLand() {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(195, now);
+      osc.frequency.exponentialRampToValueAtTime(105, now + 0.11);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.15, now + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.15);
+    }
+
+    playSquish() {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      const base = 320 + Math.random() * 140;
+      osc.frequency.setValueAtTime(base, now);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.32, now + 0.07);
+      osc.frequency.exponentialRampToValueAtTime(base * 0.92, now + 0.18);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.15, now + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.22);
+    }
+
+    playOvenPop(isSpecial = false) {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(210, now);
+      osc.frequency.exponentialRampToValueAtTime(310, now + 0.09);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.08, now + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.13);
+
+      if (isSpecial) {
+        const s = this.ctx.createOscillator();
+        s.type = 'sine';
+        s.frequency.setValueAtTime(587.33, now + 0.04);
+        s.frequency.exponentialRampToValueAtTime(880, now + 0.22);
+        const sg = this.ctx.createGain();
+        sg.gain.setValueAtTime(0.001, now + 0.04);
+        sg.gain.linearRampToValueAtTime(0.08, now + 0.07);
+        sg.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+        s.connect(sg);
+        sg.connect(this.master);
+        s.start(now + 0.04);
+        s.stop(now + 0.28);
+      }
+    }
+
+    playMachineDrop() {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(360, now);
+      osc.frequency.exponentialRampToValueAtTime(220, now + 0.09);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.07, now + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.11);
+    }
+
+    playMayoSqueeze() {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastMayoTime < 0.16) return;
+      this.lastMayoTime = now;
+
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(240 + Math.random() * 50, now);
+      osc.frequency.linearRampToValueAtTime(190 + Math.random() * 40, now + 0.12);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.045, now + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.14);
+    }
+
+    playBounce(soft = false) {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      if (soft) {
+        osc.frequency.setValueAtTime(160 + Math.random() * 50, now);
+        osc.frequency.exponentialRampToValueAtTime(110, now + 0.08);
+      } else {
+        const f = 260 + Math.random() * 120;
+        osc.frequency.setValueAtTime(f * 0.85, now);
+        osc.frequency.exponentialRampToValueAtTime(f * 1.18, now + 0.05);
+        osc.frequency.exponentialRampToValueAtTime(f * 0.9, now + 0.12);
+      }
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(soft ? 0.06 : 0.085, now + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.14);
+    }
+
+    playSteam() {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 900;
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.03, now + 0.06);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(this.master);
+      src.start(now, 0, 0.38);
+    }
+  }
+
+  const audio = new GentleAudio();
+
+  // =========================================================
+  // 3. ヘルパー描画関数（パン形状・具材ベクター描画）
+  // =========================================================
+  function createOffscreen(w, h) {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+
+  function drawRoundedSquareBread(c, cx, cy, w, h, r) {
+    const hw = w * 0.5;
+    const hh = h * 0.5;
+    c.beginPath();
+    // 食パンらしいほんのりふっくらした辺を持つ角丸四角形
+    c.moveTo(cx - hw + r, cy - hh);
+    c.quadraticCurveTo(cx, cy - hh - 4, cx + hw - r, cy - hh);
+    c.quadraticCurveTo(cx + hw + 2, cy - hh, cx + hw, cy - hh + r);
+    c.quadraticCurveTo(cx + hw + 3, cy, cx + hw, cy + hh - r);
+    c.quadraticCurveTo(cx + hw, cy + hh + 2, cx + hw - r, cy + hh);
+    c.quadraticCurveTo(cx, cy + hh + 3, cx - hw + r, cy + hh);
+    c.quadraticCurveTo(cx - hw - 2, cy + hh, cx - hw, cy + hh - r);
+    c.quadraticCurveTo(cx - hw - 3, cy, cx - hw, cy - hh + r);
+    c.quadraticCurveTo(cx - hw, cy - hh - 2, cx - hw + r, cy - hh);
+    c.closePath();
+  }
+
+  function traceBreadShape(c, type, cx, cy, w, h, inset = 0) {
+    const iw = Math.max(10, w - inset * 2);
+    const ih = Math.max(10, h - inset * 2);
+    if (type === 'round') {
+      c.beginPath();
+      c.ellipse(cx, cy, iw * 0.5, ih * 0.5, 0, 0, Math.PI * 2);
+      c.closePath();
+    } else {
+      const baseR = type === 'giant' ? 23 : 18;
+      const r = Math.max(6, baseR - inset * 0.45);
+      drawRoundedSquareBread(c, cx, cy, iw, ih, r);
+    }
+  }
+
+  // 具材の描画（ローカル中心 (0,0) に描画）
+  function drawIngredientGraphic(c, kind, radius, seed = 0, wobble = 0) {
+    c.save();
+    if (kind === 'lettuce') {
+      // フリルのついた鮮やかなレタス
+      const lobes = 9;
+      c.fillStyle = '#58b947';
+      c.strokeStyle = '#3a8c2c';
+      c.lineWidth = 2;
+      c.beginPath();
+      for (let i = 0; i <= lobes * 4; i++) {
+        const a = (i / (lobes * 4)) * Math.PI * 2;
+        const wave = Math.sin(a * lobes + seed) * 0.16 + Math.cos(a * 4 - seed) * 0.07;
+        const r = radius * (0.88 + wave);
+        const px = Math.cos(a) * r;
+        const py = Math.sin(a) * r * 0.85;
+        if (i === 0) c.moveTo(px, py);
+        else c.lineTo(px, py);
+      }
+      c.closePath();
+      c.fill();
+      c.stroke();
+
+      // 葉脈の明るい黄緑
+      c.fillStyle = '#8ee06c';
+      c.beginPath();
+      c.ellipse(0, 2, radius * 0.52, radius * 0.38, 0.2, 0, Math.PI * 2);
+      c.fill();
+      c.strokeStyle = '#b9f59d';
+      c.lineWidth = 2.2;
+      c.lineCap = 'round';
+      for (let k = -1; k <= 1; k++) {
+        c.beginPath();
+        c.moveTo(0, 4);
+        c.quadraticCurveTo(k * radius * 0.25, -radius * 0.1, k * radius * 0.48, -radius * 0.35);
+        c.stroke();
+      }
+    } else if (kind === 'ham') {
+      // 美味しそうな丸いロースハム
+      c.fillStyle = '#f48fa0';
+      c.strokeStyle = '#d96277';
+      c.lineWidth = 3;
+      c.beginPath();
+      c.ellipse(0, 0, radius, radius * 0.88, 0, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+
+      // ハムのツヤと模様
+      c.fillStyle = '#f9b3bf';
+      c.beginPath();
+      c.ellipse(-radius * 0.22, -radius * 0.18, radius * 0.45, radius * 0.25, -0.3, 0, Math.PI * 2);
+      c.fill();
+      c.strokeStyle = 'rgba(255,255,255,0.45)';
+      c.lineWidth = 1.8;
+      c.beginPath();
+      c.arc(0, 0, radius * 0.62, 0.4, 2.5);
+      c.stroke();
+    } else if (kind === 'tomato') {
+      // 輪切りトマト
+      c.fillStyle = '#ea4c3b';
+      c.strokeStyle = '#b82d1e';
+      c.lineWidth = 2.5;
+      c.beginPath();
+      c.ellipse(0, 0, radius * 0.92, radius * 0.84, 0, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+
+      c.fillStyle = '#ff7966';
+      for (let i = 0; i < 4; i++) {
+        const a = i * (Math.PI * 0.5) + 0.4;
+        c.beginPath();
+        c.ellipse(Math.cos(a) * radius * 0.42, Math.sin(a) * radius * 0.38, radius * 0.24, radius * 0.16, a, 0, Math.PI * 2);
+        c.fill();
+      }
+      c.fillStyle = '#ffd56b';
+      for (let i = 0; i < 8; i++) {
+        const a = i * (Math.PI * 0.25) + 0.2;
+        c.beginPath();
+        c.arc(Math.cos(a) * radius * 0.46, Math.sin(a) * radius * 0.42, 2.1, 0, Math.PI * 2);
+        c.fill();
+      }
+    } else if (kind === 'cheese') {
+      // とろけるスライスチーズ
+      const s = radius * 0.92;
+      c.fillStyle = '#ffcb3d';
+      c.strokeStyle = '#e0a214';
+      c.lineWidth = 2.2;
+      c.beginPath();
+      c.roundRect(-s, -s * 0.85, s * 2, s * 1.7, 8);
+      c.fill();
+      c.stroke();
+      c.fillStyle = '#ffe380';
+      c.beginPath();
+      c.ellipse(-s * 0.3, -s * 0.3, s * 0.35, s * 0.2, -0.3, 0, Math.PI * 2);
+      c.fill();
+    } else if (kind === 'egg') {
+      // ぷるぷる目玉焼き
+      const jx = Math.sin(wobble) * 2.5;
+      const jy = Math.cos(wobble * 1.3) * 2;
+      c.fillStyle = '#fffdf8';
+      c.strokeStyle = '#e5d4b3';
+      c.lineWidth = 2.2;
+      c.beginPath();
+      for (let i = 0; i <= 24; i++) {
+        const a = (i / 24) * Math.PI * 2;
+        const r = radius * (0.92 + Math.sin(a * 3 + seed) * 0.1 + Math.cos(a * 5) * 0.05);
+        const px = Math.cos(a) * r;
+        const py = Math.sin(a) * r * 0.86;
+        if (i === 0) c.moveTo(px, py);
+        else c.lineTo(px, py);
+      }
+      c.closePath();
+      c.fill();
+      c.stroke();
+
+      // 黄身
+      c.fillStyle = 'rgba(220, 140, 20, 0.22)';
+      c.beginPath();
+      c.ellipse(jx + 2, jy + 3, radius * 0.45, radius * 0.4, 0, 0, Math.PI * 2);
+      c.fill();
+
+      const grad = c.createRadialGradient(jx - 4, jy - 4, 2, jx, jy, radius * 0.44);
+      grad.addColorStop(0, '#ffe259');
+      grad.addColorStop(0.7, '#ffa726');
+      grad.addColorStop(1, '#ef7f1a');
+      c.fillStyle = grad;
+      c.beginPath();
+      c.ellipse(jx, jy, radius * 0.44, radius * 0.39, 0, 0, Math.PI * 2);
+      c.fill();
+
+      // 黄身ハイライト
+      c.fillStyle = 'rgba(255,255,255,0.75)';
+      c.beginPath();
+      c.ellipse(jx - radius * 0.14, jy - radius * 0.13, radius * 0.13, radius * 0.08, -0.5, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+  }
+
+  // =========================================================
+  // 4. パン（Bread）クラス：自由な形での真ん中くり抜き＆穴判定
+  // =========================================================
+  const CS = 220;
+  const CH = 110;
+  const GRID_N = 44; // 1セル 5x5 px
+
+  class Bread {
+    constructor(type, x, y) {
+      this.type = type; // 'normal' | 'round' | 'giant' | 'golden'
+      this.x = x;
+      this.y = y;
+      this.baseY = y;
+      this.vx = 1.22;
+      this.popScale = 0.2; // オーブンからぽんっと出るアニメ用
+      this.wobble = 0;
+      this.wobbleVel = 0;
+      this.heldCount = 0;
+      this.sparkles = [];
+
+      if (type === 'giant') {
+        this.w = 182;
+        this.h = 154;
+        this.crust = 18;
+      } else if (type === 'round') {
+        this.w = 140;
+        this.h = 136;
+        this.crust = 15;
+      } else {
+        this.w = 134;
+        this.h = 130;
+        this.crust = 15;
+      }
+
+      this.crustCanvas = createOffscreen(CS, CS);
+      this.crumbCanvas = createOffscreen(CS, CS);
+      this.solidGrid = new Uint8Array(GRID_N * GRID_N);
+      this.initialCrumbCells = 1;
+      this.crumbRemainRatio = 1.0;
+
+      this.toppings = [];   // パンの上に乗った具
+      this.mayoPoints = []; // パンの上に乗ったマヨネーズ点
+      this.trigM1 = false;
+      this.trigM1Extra = false;
+      this.trigM2 = false;
+      this.trigM2Extra = false;
+
+      this.buildTextures();
+      this.rebuildSolidGrid(true);
+    }
+
+    buildTextures() {
+      const isGolden = this.type === 'golden';
+
+      // --- 1. 耳（クラスト）の枠キャンバス ---
+      const cc = this.crustCanvas.getContext('2d');
+      cc.clearRect(0, 0, CS, CS);
+
+      // 厚み（パン側面の焼き色）
+      traceBreadShape(cc, this.type, CH, CH + 7, this.w, this.h, 0);
+      cc.fillStyle = isGolden ? '#a85d0d' : '#8a4c1c';
+      cc.fill();
+
+      // 耳本体
+      const gCrust = cc.createLinearGradient(CH - this.w * 0.5, CH - this.h * 0.5, CH + this.w * 0.5, CH + this.h * 0.5);
+      if (isGolden) {
+        gCrust.addColorStop(0, '#f7c443');
+        gCrust.addColorStop(0.5, '#e29520');
+        gCrust.addColorStop(1, '#bd6e0e');
+      } else {
+        gCrust.addColorStop(0, '#dfa05b');
+        gCrust.addColorStop(0.5, '#c67d39');
+        gCrust.addColorStop(1, '#9f5b22');
+      }
+      traceBreadShape(cc, this.type, CH, CH, this.w, this.h, 0);
+      cc.fillStyle = gCrust;
+      cc.fill();
+
+      // 耳の外周焼き目ライン
+      cc.strokeStyle = isGolden ? '#9c5408' : '#7c4114';
+      cc.lineWidth = 2.5;
+      cc.stroke();
+
+      // 内側を完全にくり抜いて「耳だけの枠」にする
+      cc.save();
+      cc.globalCompositeOperation = 'destination-out';
+      traceBreadShape(cc, this.type, CH, CH, this.w, this.h, this.crust);
+      cc.fill();
+      // 厚み部分の穴も抜く（奥側の耳の厚みだけ少し見えるようにする）
+      traceBreadShape(cc, this.type, CH, CH + 5, this.w, this.h, this.crust);
+      cc.fill();
+      cc.restore();
+
+      // 耳の内側の優しい焼き境目エッジ
+      cc.save();
+      cc.globalCompositeOperation = 'source-atop';
+      traceBreadShape(cc, this.type, CH, CH, this.w, this.h, this.crust);
+      cc.strokeStyle = isGolden ? '#ffe89c' : '#f4dfc2';
+      cc.lineWidth = 4;
+      cc.stroke();
+      cc.restore();
+
+      // --- 2. 真ん中の白いふわふわ（クラム）キャンバス ---
+      const mc = this.crumbCanvas.getContext('2d');
+      mc.clearRect(0, 0, CS, CS);
+      mc.save();
+      // 耳との間に1pxの隙間も出ないよう crust - 1.5 で作る
+      traceBreadShape(mc, this.type, CH, CH, this.w, this.h, this.crust - 1.5);
+      mc.clip();
+
+      const gCrumb = mc.createRadialGradient(CH - 8, CH - 8, 6, CH, CH, this.w * 0.55);
+      if (isGolden) {
+        gCrumb.addColorStop(0, '#fffbe0');
+        gCrumb.addColorStop(0.65, '#fff0ad');
+        gCrumb.addColorStop(1, '#f7dc79');
+      } else {
+        gCrumb.addColorStop(0, '#ffffff');
+        gCrumb.addColorStop(0.7, '#fcf9f2');
+        gCrumb.addColorStop(1, '#f1eadc');
+      }
+      mc.fillStyle = gCrumb;
+      mc.fillRect(0, 0, CS, CS);
+
+      // 食パンの柔らかい気泡テクスチャ
+      const pores = this.type === 'giant' ? 75 : 48;
+      for (let i = 0; i < pores; i++) {
+        const px = CH + (Math.random() - 0.5) * (this.w - this.crust * 2);
+        const py = CH + (Math.random() - 0.5) * (this.h - this.crust * 2);
+        const rx = 1.2 + Math.random() * 2.4;
+        const ry = 1.0 + Math.random() * 1.8;
+        mc.fillStyle = isGolden ? 'rgba(215, 165, 45, 0.20)' : 'rgba(205, 188, 160, 0.25)';
+        mc.beginPath();
+        mc.ellipse(px, py, rx, ry, Math.random() * Math.PI, 0, Math.PI * 2);
+        mc.fill();
+      }
+      mc.restore();
+    }
+
+    rebuildSolidGrid(isInit = false) {
+      const crustData = this.crustCanvas.getContext('2d').getImageData(0, 0, CS, CS).data;
+      const crumbData = this.crumbCanvas.getContext('2d').getImageData(0, 0, CS, CS).data;
+      let crumbCells = 0;
+
+      for (let gy = 0; gy < GRID_N; gy++) {
+        const py = gy * 5 + 2;
+        for (let gx = 0; gx < GRID_N; gx++) {
+          const px = gx * 5 + 2;
+          const idx = (py * CS + px) * 4 + 3;
+          if (crumbData[idx] > 90) {
+            this.solidGrid[gy * GRID_N + gx] = 1;
+            crumbCells++;
+          } else if (crustData[idx] > 110) {
+            this.solidGrid[gy * GRID_N + gx] = 2;
+          } else {
+            this.solidGrid[gy * GRID_N + gx] = 0;
+          }
+        }
+      }
+
+      if (isInit) {
+        this.initialCrumbCells = Math.max(1, crumbCells);
+      }
+      this.crumbRemainRatio = crumbCells / this.initialCrumbCells;
+    }
+
+    // ローカル座標 (lx, ly) のセル種別 (0:穴, 1:白い中身, 2:耳)
+    sampleAtLocal(lx, ly) {
+      const gx = Math.floor((lx + CH) / 5);
+      const gy = Math.floor((ly + CH) / 5);
+      if (gx < 0 || gx >= GRID_N || gy < 0 || gy >= GRID_N) return 0;
+      return this.solidGrid[gy * GRID_N + gx];
+    }
+
+    // 具材が (lx, ly) 半径 r に載ったとき、パンがどれくらい支えているか (0.0〜1.0)
+    getSupportRatio(lx, ly, r) {
+      let total = 0;
+      let solid = 0;
+      const step = 6;
+      const rSq = r * r;
+      for (let dy = -r; dy <= r; dy += step) {
+        for (let dx = -r; dx <= r; dx += step) {
+          if (dx * dx + dy * dy <= rSq) {
+            total++;
+            if (this.sampleAtLocal(lx + dx, ly + dy) > 0) solid++;
+          }
+        }
+      }
+      return total > 0 ? solid / total : 0;
+    }
+
+    containsWorldPoint(wx, wy, pad = 10) {
+      const lx = wx - this.x;
+      const ly = wy - this.y;
+      if (this.type === 'round') {
+        const rx = this.w * 0.5 + pad;
+        const ry = this.h * 0.5 + pad;
+        return (lx * lx) / (rx * rx) + (ly * ly) / (ry * ry) <= 1;
+      }
+      return Math.abs(lx) <= this.w * 0.5 + pad && Math.abs(ly) <= this.h * 0.5 + pad;
+    }
+
+    isInsideCrumbBounds(wx, wy) {
+      const lx = wx - this.x;
+      const ly = wy - this.y;
+      if (this.type === 'round') {
+        const rx = this.w * 0.5 - this.crust * 0.4;
+        const ry = this.h * 0.5 - this.crust * 0.4;
+        return (lx * lx) / (rx * rx) + (ly * ly) / (ry * ry) <= 1;
+      }
+      return Math.abs(lx) <= this.w * 0.5 - this.crust * 0.4 &&
+             Math.abs(ly) <= this.h * 0.5 - this.crust * 0.4;
+    }
+
+    // プレイヤーのストロークから白い真ん中を好きな形にくり抜く
+    cutMiddle(localPoints, isPullOut = false) {
+      if (!localPoints || localPoints.length === 0) return null;
+
+      const shapeC = createOffscreen(CS, CS);
+      const sc = shapeC.getContext('2d');
+      sc.fillStyle = '#ffffff';
+      sc.strokeStyle = '#ffffff';
+      sc.lineCap = 'round';
+      sc.lineJoin = 'round';
+
+      let totalDist = 0;
+      let signedAngleSum = 0;
+      for (let i = 1; i < localPoints.length; i++) {
+        const dx = localPoints[i].x - localPoints[i - 1].x;
+        const dy = localPoints[i].y - localPoints[i - 1].y;
+        totalDist += Math.hypot(dx, dy);
+        if (i >= 2) {
+          const pdx = localPoints[i - 1].x - localPoints[i - 2].x;
+          const pdy = localPoints[i - 1].y - localPoints[i - 2].y;
+          const a1 = Math.atan2(pdy, pdx);
+          const a2 = Math.atan2(dy, dx);
+          let da = a2 - a1;
+          while (da > Math.PI) da -= Math.PI * 2;
+          while (da < -Math.PI) da += Math.PI * 2;
+          signedAngleSum += da;
+        }
+      }
+
+      const first = localPoints[0];
+      const last = localPoints[localPoints.length - 1];
+      const endDist = Math.hypot(last.x - first.x, last.y - first.y);
+
+      if (totalDist < 20) {
+        // タップまたはすぐ引っ張り出した場合：ふわふわ雲形ちぎり塊
+        const r = isPullOut ? (this.type === 'giant' ? 52 : 44) : (this.type === 'giant' ? 42 : 35);
+        const cx = CH + first.x;
+        const cy = CH + first.y;
+        sc.beginPath();
+        sc.arc(cx, cy, r * 0.82, 0, Math.PI * 2);
+        sc.fill();
+        const bumps = 8;
+        for (let b = 0; b < bumps; b++) {
+          const ang = (b / bumps) * Math.PI * 2 + Math.random() * 0.3;
+          const bx = cx + Math.cos(ang) * r * 0.58;
+          const by = cy + Math.sin(ang) * r * 0.58;
+          sc.beginPath();
+          sc.arc(bx, by, r * (0.4 + Math.random() * 0.12), 0, Math.PI * 2);
+          sc.fill();
+        }
+      } else {
+        // ぐるっと囲んだか判定（星・ハート・丸・三角などの形をそのまま抜く！）
+        const isClosedLoop = (totalDist > 75 && endDist < 68) || Math.abs(signedAngleSum) > Math.PI * 1.35;
+
+        sc.beginPath();
+        sc.moveTo(CH + first.x, CH + first.y);
+        for (let i = 1; i < localPoints.length; i++) {
+          sc.lineTo(CH + localPoints[i].x, CH + localPoints[i].y);
+        }
+        if (isClosedLoop) {
+          sc.closePath();
+          sc.fill();
+          sc.lineWidth = 18;
+          sc.stroke();
+        } else {
+          // 自由な線・ジグザグ・三日月なぞり
+          sc.lineWidth = this.type === 'giant' ? 40 : 34;
+          sc.stroke();
+          // ちぎったパンらしいふわふわ凹凸を添える
+          for (let i = 0; i < localPoints.length; i += 2) {
+            const pt = localPoints[i];
+            sc.beginPath();
+            sc.arc(CH + pt.x + (Math.random() - 0.5) * 6, CH + pt.y + (Math.random() - 0.5) * 6, 16 + Math.random() * 6, 0, Math.PI * 2);
+            sc.fill();
+          }
+        }
+      }
+
+      // 現在の白い中身（crumbCanvas）との共通部分を切り出す（耳は絶対に傷つかない）
+      const pieceRaw = createOffscreen(CS, CS);
+      const pc = pieceRaw.getContext('2d');
+      pc.drawImage(shapeC, 0, 0);
+      pc.globalCompositeOperation = 'source-in';
+      pc.drawImage(this.crumbCanvas, 0, 0);
+
+      // 実際に白い部分が抜けたかピクセル走査＆バウンディングボックス取得
+      const imgData = pc.getImageData(0, 0, CS, CS).data;
+      let minX = CS, minY = CS, maxX = 0, maxY = 0;
+      let hitPixels = 0;
+      for (let y = 0; y < CS; y += 3) {
+        for (let x = 0; x < CS; x += 3) {
+          if (imgData[(y * CS + x) * 4 + 3] > 80) {
+            hitPixels++;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      if (hitPixels < 10) {
+        // 空振り時もパンがぷるっと可愛く揺れる
+        this.wobbleVel = 0.16;
+        return null;
+      }
+
+      // パン本体の crumbCanvas からくり抜く（穴をあける）
+      const mc = this.crumbCanvas.getContext('2d');
+      mc.save();
+      mc.globalCompositeOperation = 'destination-out';
+      mc.drawImage(shapeC, 0, 0);
+      mc.restore();
+
+      // もし残りカスがほんの少し（8%未満）だけ耳際に残っていたら綺麗に抜いて気持ちよくする
+      this.rebuildSolidGrid(false);
+      if (this.crumbRemainRatio > 0 && this.crumbRemainRatio < 0.07) {
+        // 残っていた細片もこのピースに合流させてスッキリ耳枠にする
+        pc.globalCompositeOperation = 'source-over';
+        pc.drawImage(this.crumbCanvas, 0, 0);
+        mc.clearRect(0, 0, CS, CS);
+        this.rebuildSolidGrid(false);
+        minX = Math.max(0, Math.min(minX, Math.floor(CH - this.w * 0.5)));
+        minY = Math.max(0, Math.min(minY, Math.floor(CH - this.h * 0.5)));
+        maxX = Math.min(CS - 1, Math.max(maxX, Math.ceil(CH + this.w * 0.5)));
+        maxY = Math.min(CS - 1, Math.max(maxY, Math.ceil(CH + this.h * 0.5)));
+      }
+
+      // 切り抜いたパン片を立体感のあるふわふわスプライトにトリミング
+      const pad = 8;
+      minX = Math.max(0, minX - pad);
+      minY = Math.max(0, minY - pad);
+      maxX = Math.min(CS - 1, maxX + pad);
+      maxY = Math.min(CS - 1, maxY + pad);
+      const pw = Math.max(16, maxX - minX + 1);
+      const ph = Math.max(16, maxY - minY + 1);
+
+      const finalSprite = createOffscreen(pw, ph + 5);
+      const fc = finalSprite.getContext('2d');
+
+      // ちぎったパンのふわふわ厚み（下部オフセット）
+      fc.save();
+      fc.drawImage(pieceRaw, minX, minY, pw, ph, 0, 4, pw, ph);
+      fc.globalCompositeOperation = 'source-atop';
+      fc.fillStyle = this.type === 'golden' ? '#e5c158' : '#dfd4be';
+      fc.fillRect(0, 0, pw, ph + 5);
+      fc.restore();
+
+      // 表面の白いふわふわクラム
+      fc.drawImage(pieceRaw, minX, minY, pw, ph, 0, 0, pw, ph);
+
+      const centerLocalX = (minX + maxX) * 0.5 - CH;
+      const centerLocalY = (minY + maxY) * 0.5 - CH;
+
+      this.wobbleVel = 0.25;
+
+      // すでにパンの上に載っていた具やマヨネーズの足元が穴になったら下へ落とす！
+      this.checkDislodgedToppings();
+
+      return {
+        sprite: finalSprite,
+        w: pw,
+        h: ph + 5,
+        worldX: this.x + centerLocalX,
+        worldY: this.y + centerLocalY,
+        isGolden: this.type === 'golden',
+        areaFactor: Math.min(1.5, Math.sqrt((hitPixels * 9) / 2500))
+      };
+    }
+
+    checkDislodgedToppings() {
+      // 具材の足元チェック
+      for (let i = this.toppings.length - 1; i >= 0; i--) {
+        const t = this.toppings[i];
+        const sup = this.getSupportRatio(t.lx, t.ly, t.r * 0.65);
+        if (sup < 0.34) {
+          this.toppings.splice(i, 1);
+          spawnFallingIngredient(
+            t.kind,
+            this.x + t.lx,
+            this.y + t.ly,
+            this.vx * 0.6 + (Math.random() - 0.5) * 1.2,
+            1.2,
+            t.r,
+            t.rot,
+            true
+          );
+        }
+      }
+      // マヨネーズ点の足元チェック
+      let prevDrop = null;
+      for (let i = this.mayoPoints.length - 1; i >= 0; i--) {
+        const mp = this.mayoPoints[i];
+        if (this.sampleAtLocal(mp.lx, mp.ly) === 0) {
+          this.mayoPoints.splice(i, 1);
+          prevDrop = spawnFallingMayo(this.x + mp.lx, this.y + mp.ly, mp.color, prevDrop, this.vx * 0.4);
+        } else {
+          prevDrop = null;
+        }
+      }
+    }
+
+    update(dt, rightNeighbor) {
+      // オーブンからの飛び出しスケール復帰
+      if (this.popScale < 1) {
+        this.popScale += (1 - this.popScale) * 0.18 * dt;
+        if (this.popScale > 0.995) this.popScale = 1;
+      }
+
+      // ぷるぷる揺れ減衰
+      this.wobble += this.wobbleVel * dt;
+      this.wobbleVel -= this.wobble * 0.22 * dt;
+      this.wobbleVel *= Math.pow(0.82, dt);
+
+      // 指で触られている間はなぞりやすいよう少し減速、前のパンが詰まっていたら車間距離を保つ
+      let targetVx = this.heldCount > 0 ? 0.22 : 1.24;
+      if (rightNeighbor) {
+        const minGap = (this.w + rightNeighbor.w) * 0.5 + 26;
+        const dist = rightNeighbor.x - this.x;
+        if (dist < minGap) {
+          targetVx = Math.min(targetVx, Math.max(0, rightNeighbor.vx * 0.85));
+        }
+      }
+      this.vx += (targetVx - this.vx) * 0.2 * dt;
+      this.x += this.vx * dt;
+      this.y = this.baseY + Math.sin(this.x * 0.06) * 0.8;
+
+      // 金色パンのキラキラ粒
+      if (this.type === 'golden' && Math.random() < 0.18 * dt) {
+        this.sparkles.push({
+          lx: (Math.random() - 0.5) * this.w * 0.9,
+          ly: (Math.random() - 0.5) * this.h * 0.9,
+          life: 1.0,
+          size: 2.5 + Math.random() * 3
+        });
+      }
+      for (let i = this.sparkles.length - 1; i >= 0; i--) {
+        this.sparkles[i].life -= 0.03 * dt;
+        this.sparkles[i].ly -= 0.3 * dt;
+        if (this.sparkles[i].life <= 0) this.sparkles.splice(i, 1);
+      }
+    }
+
+    draw(c, time) {
+      c.save();
+      c.translate(this.x, this.y);
+      const sx = this.popScale * (1 + this.wobble * 0.08);
+      const sy = this.popScale * (1 - this.wobble * 0.08);
+      c.scale(sx, sy);
+
+      // 1. パンの影（耳と残っている真ん中それぞれの影を描くので、穴にはちゃんと光が抜ける！）
+      c.save();
+      c.globalAlpha = 0.24;
+      c.filter = 'brightness(0)';
+      c.drawImage(this.crumbCanvas, -CH + 4, -CH + 10);
+      c.drawImage(this.crustCanvas, -CH + 4, -CH + 10);
+      c.restore();
+
+      // 2. くり抜かれた穴の断面厚み（白い真ん中の断面が少し立体的に見える）
+      c.save();
+      c.drawImage(this.crumbCanvas, -CH, -CH + 4);
+      c.restore();
+
+      // 3. 残っている白い真ん中（クラム）
+      c.drawImage(this.crumbCanvas, -CH, -CH);
+
+      // 4. 耳の枠（クラスト）
+      c.drawImage(this.crustCanvas, -CH, -CH);
+
+      // 5. パンの上に載った具材
+      for (let i = 0; i < this.toppings.length; i++) {
+        const t = this.toppings[i];
+        c.save();
+        c.translate(t.lx, t.ly);
+        c.rotate(t.rot);
+        const bounce = t.landBounce > 0 ? 1 + Math.sin(t.landBounce * Math.PI) * 0.18 : 1;
+        if (t.landBounce > 0) t.landBounce = Math.max(0, t.landBounce - 0.08);
+        c.scale(bounce, 2 - bounce);
+        drawIngredientGraphic(c, t.kind, t.r, t.seed, time * 5 + t.seed);
+        c.restore();
+      }
+
+      // 6. パンの上に載ったマヨネーズ
+      if (this.mayoPoints.length > 0) {
+        c.save();
+        c.lineCap = 'round';
+        c.lineJoin = 'round';
+        for (let i = 0; i < this.mayoPoints.length; i++) {
+          const mp = this.mayoPoints[i];
+          const prev = i > 0 ? this.mayoPoints[i - 1] : null;
+          if (prev && mp.seq === prev.seq + 1 && Math.hypot(mp.lx - prev.lx, mp.ly - prev.ly) < 28) {
+            c.strokeStyle = 'rgba(195, 175, 120, 0.35)';
+            c.lineWidth = mp.r * 2 + 2;
+            c.beginPath();
+            c.moveTo(prev.lx, prev.ly + 2);
+            c.lineTo(mp.lx, mp.ly + 2);
+            c.stroke();
+
+            c.strokeStyle = mp.color;
+            c.lineWidth = mp.r * 2;
+            c.beginPath();
+            c.moveTo(prev.lx, prev.ly);
+            c.lineTo(mp.lx, mp.ly);
+            c.stroke();
+          } else {
+            c.fillStyle = mp.color;
+            c.beginPath();
+            c.arc(mp.lx, mp.ly, mp.r, 0, Math.PI * 2);
+            c.fill();
+          }
+        }
+        c.restore();
+      }
+
+      // 7. 金色パンのきらめき星粒
+      for (const sp of this.sparkles) {
+        c.save();
+        c.translate(sp.lx, sp.ly);
+        c.fillStyle = `rgba(255, 250, 190, ${sp.life})`;
+        const r = sp.size;
+        c.beginPath();
+        c.moveTo(0, -r * 1.6);
+        c.quadraticCurveTo(r * 0.3, -r * 0.3, r * 1.6, 0);
+        c.quadraticCurveTo(r * 0.3, r * 0.3, 0, r * 1.6);
+        c.quadraticCurveTo(-r * 0.3, r * 0.3, -r * 1.6, 0);
+        c.quadraticCurveTo(-r * 0.3, -r * 0.3, 0, -r * 1.6);
+        c.fill();
+        c.restore();
+      }
+
+      c.restore();
+    }
+  }
+
+  // =========================================================
+  // 5. 工場の状態・コレクション山・永続蓄積レイヤー
+  // =========================================================
+  const breads = [];
+  const crumbsParticles = []; // ちぎったときの白いパンくずパーティクル
+  const flyingPieces = [];    // パンからコレクションへ飛んでいる真ん中
+  const settledPieces = [];   // コレクション山の表面にあるぷるぷる真ん中
+  const fallingIngredients = []; // 空中の具材
+  const fallingMayos = [];       // 空中のマヨネーズ粒・紐
+  const steams = [];             // 工場の湯気
+
+  let breadSpawnTimer = 30;
+  let spawnedBreadCount = 0;
+  let hasStolenOnce = false;
+  let chaosScore = 0; // 落ちた具やマヨが増えるほど工場が賑やかになる指標
+
+  // --- 右端：「食べた真ん中」コレクションエリア (X: 956〜1180) ---
+  const COL_X = 958;
+  const COL_W = 222;
+  const COL_BASKET_Y = 748;
+  const collectionBaseCanvas = createOffscreen(COL_W, LH);
+  const colColumns = new Float32Array(10).fill(COL_BASKET_Y - 12);
+
+  // 最初から小さくてふわふわのパン片を1つだけお皿にちょこんと置いておき、文字なしで場所を示す
+  function initCollectionPlate() {
+    const sample = createOffscreen(44, 38);
+    const sc = sample.getContext('2d');
+    sc.fillStyle = '#dfd4be';
+    sc.beginPath();
+    sc.arc(22, 22, 14, 0, Math.PI * 2);
+    sc.fill();
+    sc.fillStyle = '#fffdf7';
+    sc.beginPath();
+    sc.arc(22, 18, 14, 0, Math.PI * 2);
+    sc.fill();
+    sc.beginPath();
+    sc.arc(14, 20, 10, 0, Math.PI * 2);
+    sc.arc(30, 20, 10, 0, Math.PI * 2);
+    sc.fill();
+
+    settledPieces.push({
+      sprite: sample,
+      w: 44,
+      h: 38,
+      x: COL_X + COL_W * 0.5,
+      y: COL_BASKET_Y - 16,
+      rot: -0.08,
+      scale: 1,
+      jiggle: 0,
+      jiggleVel: 0,
+      isGolden: false
+    });
+  }
+  initCollectionPlate();
+
+  function pickCollectionTarget() {
+    // 一番低い列付近を選んで綺麗に山盛りにしていく
+    let bestIdx = 0;
+    let lowestY = -9999;
+    for (let i = 1; i < colColumns.length - 1; i++) {
+      const jitterY = colColumns[i] + (Math.random() - 0.5) * 32;
+      if (jitterY > lowestY) {
+        lowestY = jitterY;
+        bestIdx = i;
+      }
+    }
+    const tx = COL_X + 34 + (bestIdx / (colColumns.length - 1)) * (COL_W - 68) + (Math.random() - 0.5) * 18;
+    let ty = colColumns[bestIdx] - 8;
+
+    // 画面上端近くまで山が高くなったら、手前の重なり層として中腹〜上部にふっくら積もり続ける（消えない！）
+    if (ty < 105) {
+      ty = 105 + Math.random() * 520;
+    } else {
+      colColumns[bestIdx] -= 13;
+      if (bestIdx > 0) colColumns[bestIdx - 1] -= 5;
+      if (bestIdx < colColumns.length - 1) colColumns[bestIdx + 1] -= 5;
+    }
+    return { x: tx, y: ty };
+  }
+
+  function settlePieceIntoMountain(fp) {
+    audio.playLand();
+    // アクティブ数が110個を超えたら一番奥の古い1個を背景レイヤーにそのまま焼き付け（見た目には永久に消えない）
+    if (settledPieces.length > 110) {
+      const old = settledPieces.shift();
+      const bc = collectionBaseCanvas.getContext('2d');
+      bc.save();
+      bc.translate(old.x - COL_X, old.y);
+      bc.rotate(old.rot);
+      bc.drawImage(old.sprite, -old.w * 0.5, -old.h * 0.5);
+      bc.restore();
+    }
+
+    settledPieces.push({
+      sprite: fp.sprite,
+      w: fp.w,
+      h: fp.h,
+      x: fp.tx,
+      y: fp.ty,
+      rot: fp.targetRot,
+      scale: 1,
+      jiggle: 0.28,
+      jiggleVel: 0,
+      isGolden: fp.isGolden
+    });
+
+    // 着地時に周囲のパン片もぷるんと連鎖して揺れる
+    for (let i = Math.max(0, settledPieces.length - 18); i < settledPieces.length - 1; i++) {
+      const sp = settledPieces[i];
+      const d = Math.hypot(sp.x - fp.tx, sp.y - fp.ty);
+      if (d < 95) {
+        sp.jiggleVel += (1 - d / 95) * 0.12;
+      }
+    }
+  }
+
+  // --- 下部機械＆床の永続蓄積システム (X: 50〜955, Y: 420〜820) ---
+  const MESS_X = 50;
+  const MESS_Y = 420;
+  const MESS_W = 910;
+  const MESS_H = 400;
+  const floorMessCanvas = createOffscreen(MESS_W, MESS_H);
+  const FLOOR_BASE_Y = 762;
+  const PILE_BINS = 114; // 8px刻み
+  const floorPileY = new Float32Array(PILE_BINS).fill(FLOOR_BASE_Y);
+
+  function getFloorHeightAt(wx) {
+    const bi = Math.max(0, Math.min(PILE_BINS - 1, Math.floor((wx - MESS_X) / 8)));
+    return floorPileY[bi];
+  }
+
+  function raiseFloorPile(wx, amount, spread = 3) {
+    const center = Math.floor((wx - MESS_X) / 8);
+    for (let d = -spread; d <= spread; d++) {
+      const bi = center + d;
+      if (bi >= 2 && bi < PILE_BINS - 2) {
+        const w = Math.cos((d / (spread + 1)) * Math.PI * 0.5);
+        // 最大でもコンベア裏を塞がない高さ (Y=585) までに抑えて横に広げる
+        if (floorPileY[bi] > 585) {
+          floorPileY[bi] -= amount * w;
+        }
+      }
+    }
+  }
+
+  // コンベア下の歯車2つ（独自オフスクリーンCanvasを持ち、垂れたマヨや具が張り付いて一緒に回転！）
+  const gears = [
+    { x: 522, y: 540, r: 52, teeth: 12, angle: 0, speed: 0.018, color: '#6b7f94', rim: '#516275', canvas: createOffscreen(140, 140), stuckItems: [] },
+    { x: 612, y: 572, r: 42, teeth: 10, angle: 0.3, speed: -0.0225, color: '#7d8f9e', rim: '#5d6e7d', canvas: createOffscreen(120, 120), stuckItems: [] }
+  ];
+  const gearMayoStrands = []; // 2つのギア間でビヨ〜ンと伸び縮みするマヨネーズ糸
+
+  // 蒸気パイプ＆バネ揺れ受け皿 (タマゴ機の真下 X=698)
+  const springTray = {
+    x: 702,
+    y: 552,
+    w: 92,
+    tilt: 0,
+    tiltVel: 0,
+    bounceY: 0,
+    bounceVel: 0,
+    drapedItems: [] // パイプや皿に引っかかっている目玉焼き・具
+  };
+
+  // マヨネーズ機の真下で回る2連ベルト車輪 (X=832, 868)
+  const pulleys = [
+    { x: 830, y: 524, r: 36, angle: 0, speed: 0.032, canvas: createOffscreen(100, 100) },
+    { x: 866, y: 618, r: 44, angle: 0, speed: 0.026, canvas: createOffscreen(116, 116) }
+  ];
+  const pulleyMayoStrands = []; // 車輪どうしに絡みつくマヨネーズ糸
+
+  // 床をトコトコ走るお掃除ミニロボ（ぜんまいネズミ型ロボ）
+  const miniBots = [
+    { x: 260, y: FLOOR_BASE_Y, vx: 1.15, dir: 1, spin: 0, hats: [], active: true, color: '#56a8c6', wheelPhase: 0 },
+    { x: 780, y: FLOOR_BASE_Y, vx: -1.3, dir: -1, spin: 0, hats: [], active: false, color: '#e68a5c', wheelPhase: 0 }
+  ];
+
+  // =========================================================
+  // 6. 後工程の3台の機械＆具材・マヨネーズ生成
+  // =========================================================
+  const machines = {
+    m1: { x: 535, anim: 0, swing: 0, lamp: 0 }, // レタス・ハム・トマト・チーズ機
+    m2: { x: 698, anim: 0, swing: 0, lamp: 0 }, // ぷるぷるタマゴ機
+    m3: { x: 848, active: 0, nozzleOffset: 0, seq: 0, prevFallingMayo: null, lamp: 0 } // マヨネーズ機
+  };
+
+  function spawnFallingIngredient(kind, x, y, vx, vy, r, rot = 0, alreadyPassedConveyor = false) {
+    fallingIngredients.push({
+      kind,
+      x,
+      y,
+      vx,
+      vy,
+      r,
+      rot,
+      vrot: (Math.random() - 0.5) * 0.08,
+      seed: Math.random() * 10,
+      passedBreadLine: alreadyPassedConveyor,
+      bounces: 0
+    });
+  }
+
+  function spawnFallingMayo(x, y, color, prevDrop, vx = 0) {
+    const drop = {
+      x,
+      y,
+      vx: vx + (Math.random() - 0.5) * 0.35,
+      vy: 2.2,
+      r: 4.8 + Math.random() * 1.4,
+      color,
+      prev: prevDrop,
+      settled: false
+    };
+    fallingMayos.push(drop);
+    return drop;
+  }
+
+  function triggerMachine1(bread) {
+    machines.m1.anim = 1.0;
+    machines.m1.lamp = 1.0;
+    audio.playMachineDrop();
+
+    const secondChoices = ['ham', 'tomato', 'cheese'];
+    const kind2 = secondChoices[Math.floor(Math.random() * secondChoices.length)];
+
+    // 1枚目：レタス
+    spawnFallingIngredient('lettuce', machines.m1.x - 6, 248, bread.vx * 0.88, 3.2, 31, (Math.random() - 0.5) * 0.5, false);
+    // 2枚目：ハム or トマト or チーズ（少し遅れて重なる）
+    setTimeout(() => {
+      spawnFallingIngredient(kind2, machines.m1.x + 5, 242, bread.vx * 0.88, 3.4, 27, (Math.random() - 0.5) * 0.6, false);
+    }, 110);
+  }
+
+  function triggerMachine2(bread) {
+    machines.m2.anim = 1.0;
+    machines.m2.lamp = 1.0;
+    audio.playMachineDrop();
+    spawnFallingIngredient('egg', machines.m2.x, 255, bread.vx * 0.88, 3.3, 29, (Math.random() - 0.5) * 0.4, false);
+  }
+
+  // =========================================================
+  // 7. タッチ／ドラッグ操作（マルチタッチ対応）
+  // =========================================================
+  const activeTouches = new Map();
+
+  function spawnCrumbDust(wx, wy, isGolden, count = 4) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 0.6 + Math.random() * 2.2;
+      crumbsParticles.push({
+        x: wx + (Math.random() - 0.5) * 10,
+        y: wy + (Math.random() - 0.5) * 10,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 1.2,
+        r: 2 + Math.random() * 3.2,
+        color: isGolden ? '#ffe787' : '#fffdf7',
+        life: 1.0
+      });
+    }
+  }
+
+  function launchPieceToCollection(pieceData, startX, startY) {
+    const target = pickCollectionTarget();
+    hasStolenOnce = true;
+    flyingPieces.push({
+      sprite: pieceData.sprite,
+      w: pieceData.w,
+      h: pieceData.h,
+      sx: startX,
+      sy: startY,
+      x: startX,
+      y: startY,
+      tx: target.x,
+      ty: target.y,
+      t: 0,
+      speed: 0.032 + Math.random() * 0.008,
+      arcHeight: 110 + Math.random() * 70,
+      rot: 0,
+      targetRot: (Math.random() - 0.5) * 0.55,
+      popAnim: 1.0,
+      isGolden: pieceData.isGolden
+    });
+  }
+
+  function pokeCollectionMountain(wx, wy) {
+    let hitAny = false;
+    for (let i = settledPieces.length - 1; i >= 0; i--) {
+      const sp = settledPieces[i];
+      const d = Math.hypot(sp.x - wx, sp.y - wy);
+      if (d < 85) {
+        sp.jiggleVel += (1 - d / 85) * 0.28;
+        hitAny = true;
+      }
+    }
+    if (hitAny) {
+      audio.playSquish();
+      spawnCrumbDust(wx, wy, Math.random() < 0.25, 3);
+    }
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    audio.init();
+    canvas.setPointerCapture(e.pointerId);
+    const pt = screenToWorld(e.clientX, e.clientY);
+
+    // 右端のコレクション山を触った場合：ぷにぷに揺れる遊び
+    if (pt.x >= COL_X - 10) {
+      pokeCollectionMountain(pt.x, pt.y);
+      activeTouches.set(e.pointerId, { mode: 'collection', lastPokeX: pt.x, lastPokeY: pt.y });
+      return;
+    }
+
+    // コンベア上のパンを探す（手前・右側から優先）
+    let targetBread = null;
+    for (let i = breads.length - 1; i >= 0; i--) {
+      const b = breads[i];
+      if (b.x > 55 && b.x < 945 && b.containsWorldPoint(pt.x, pt.y, 14)) {
+        targetBread = b;
+        break;
+      }
+    }
+
+    if (targetBread) {
+      targetBread.heldCount++;
+      const lx = pt.x - targetBread.x;
+      const ly = pt.y - targetBread.y;
+      activeTouches.set(e.pointerId, {
+        mode: 'carving',
+        bread: targetBread,
+        points: [{ x: lx, y: ly }],
+        lastX: pt.x,
+        lastY: pt.y,
+        carriedPiece: null
+      });
+      audio.playTear();
+      spawnCrumbDust(pt.x, pt.y, targetBread.type === 'golden', 4);
+    } else {
+      // 床のお掃除ミニロボをちょんと触ったら嬉しそうにジャンプ・スピン
+      for (const bot of miniBots) {
+        if (bot.active && Math.hypot(pt.x - bot.x, pt.y - (bot.y - 18)) < 42) {
+          bot.spin = 1.0;
+          audio.playBounce(false);
+        }
+      }
+      // パンがまだ指の下になくても、そのままドラッグして流れてくるパンをなぞれるように待機モード登録
+      activeTouches.set(e.pointerId, { mode: 'seeking', lastX: pt.x, lastY: pt.y });
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', e => {
+    e.preventDefault();
+    const st = activeTouches.get(e.pointerId);
+    if (!st) return;
+    const pt = screenToWorld(e.clientX, e.clientY);
+
+    if (st.mode === 'collection') {
+      if (Math.hypot(pt.x - st.lastPokeX, pt.y - st.lastPokeY) > 28) {
+        pokeCollectionMountain(pt.x, pt.y);
+        st.lastPokeX = pt.x;
+        st.lastPokeY = pt.y;
+      }
+      return;
+    }
+
+    if (st.mode === 'seeking') {
+      if (pt.x >= COL_X) return;
+      for (let i = breads.length - 1; i >= 0; i--) {
+        const b = breads[i];
+        if (b.x > 60 && b.x < 940 && b.isInsideCrumbBounds(pt.x, pt.y)) {
+          b.heldCount++;
+          st.mode = 'carving';
+          st.bread = b;
+          st.points = [{ x: pt.x - b.x, y: pt.y - b.y }];
+          audio.playTear();
+          break;
+        }
+      }
+      return;
+    }
+
+    if (st.mode === 'carving') {
+      const b = st.bread;
+      const lx = pt.x - b.x;
+      const ly = pt.y - b.y;
+      const prev = st.points[st.points.length - 1];
+
+      // もしパンの外へ大きく引っ張り出したら、その時点でスポッと抜けて指についてくる！
+      const outsideDist = Math.max(Math.abs(lx) - b.w * 0.56, Math.abs(ly) - b.h * 0.56);
+      if (outsideDist > 26) {
+        b.heldCount = Math.max(0, b.heldCount - 1);
+        const piece = b.cutMiddle(st.points, true);
+        if (piece) {
+          audio.playPop(piece.isGolden, piece.areaFactor);
+          spawnCrumbDust(piece.worldX, piece.worldY, piece.isGolden, 9);
+          st.mode = 'carrying';
+          st.carriedPiece = piece;
+          st.carryX = pt.x;
+          st.carryY = pt.y;
+        } else {
+          st.mode = 'seeking';
+        }
+        return;
+      }
+
+      if (Math.hypot(lx - prev.x, ly - prev.y) >= 6) {
+        // パンの内側範囲にクランプして気持ちよく軌跡を記録
+        const maxLx = b.w * 0.5 - b.crust * 0.3;
+        const maxLy = b.h * 0.5 - b.crust * 0.3;
+        const clx = Math.max(-maxLx, Math.min(maxLx, lx));
+        const cly = Math.max(-maxLy, Math.min(maxLy, ly));
+        st.points.push({ x: clx, y: cly });
+        audio.playTear();
+        if (Math.random() < 0.65) {
+          spawnCrumbDust(b.x + clx, b.y + cly, b.type === 'golden', 2);
+        }
+      }
+      return;
+    }
+
+    if (st.mode === 'carrying' && st.carriedPiece) {
+      st.carryX = pt.x;
+      st.carryY = pt.y;
+    }
+  }, { passive: false });
+
+  function finishPointer(e) {
+    const st = activeTouches.get(e.pointerId);
+    if (!st) return;
+    activeTouches.delete(e.pointerId);
+
+    if (st.mode === 'carving' && st.bread) {
+      const b = st.bread;
+      b.heldCount = Math.max(0, b.heldCount - 1);
+      const piece = b.cutMiddle(st.points, false);
+      if (piece) {
+        audio.playPop(piece.isGolden, piece.areaFactor);
+        spawnCrumbDust(piece.worldX, piece.worldY, piece.isGolden, 10);
+        launchPieceToCollection(piece, piece.worldX, piece.worldY);
+      }
+    } else if (st.mode === 'carrying' && st.carriedPiece) {
+      launchPieceToCollection(st.carriedPiece, st.carryX, st.carryY);
+    }
+  }
+
+  canvas.addEventListener('pointerup', finishPointer);
+  canvas.addEventListener('pointercancel', finishPointer);
+
+  // =========================================================
+  // 8. 物理＆工場シミュレーション更新ループ
+  // =========================================================
+  let conveyorOffset = 0;
+  let globalTime = 0;
+  let ovenFlamePhase = 0;
+  let steamTimer = 0;
+  let lastSpecialBread = false;
+
+  // 窓のほこり光パーティクル
+  const motes = Array.from({ length: 24 }, () => ({
+    x: 130 + Math.random() * 380,
+    y: 40 + Math.random() * 250,
+    r: 1.5 + Math.random() * 2.5,
+    phase: Math.random() * Math.PI * 2,
+    speed: 0.15 + Math.random() * 0.25
+  }));
+
+  function spawnNextBread() {
+    let type = 'normal';
+    if (spawnedBreadCount >= 2 && !lastSpecialBread) {
+      const r = Math.random();
+      if (r < 0.14) type = 'golden';
+      else if (r < 0.29) type = 'round';
+      else if (r < 0.43) type = 'giant';
+    }
+    lastSpecialBread = type !== 'normal';
+    spawnedBreadCount++;
+
+    const b = new Bread(type, 68, 360);
+    breads.unshift(b); // 左端（配列先頭）に追加、右側ほどインデックスが大きい
+    audio.playOvenPop(type === 'golden' || type === 'giant');
+
+    // オーブンから湯気をぷしゅっと出す
+    for (let i = 0; i < 4; i++) {
+      steams.push({
+        x: 86 + Math.random() * 18,
+        y: 280 + Math.random() * 30,
+        vx: 0.5 + Math.random() * 1.1,
+        vy: -0.9 - Math.random() * 0.9,
+        r: 10 + Math.random() * 10,
+        life: 1.0
+      });
+    }
+  }
+
+  // 起動直後にすでに1個パンが流れている状態にして待ち時間ゼロにする
+  const firstBread = new Bread('normal', 210, 360);
+  firstBread.popScale = 1;
+  breads.push(firstBread);
+  spawnedBreadCount = 1;
+
+  function updateSimulation(dt) {
+    globalTime += 0.01667 * dt;
+    ovenFlamePhase += 0.09 * dt;
+    conveyorOffset = (conveyorOffset + 1.24 * dt) % 36;
+
+    const chaosFactor = Math.min(1.0, chaosScore / 85);
+    if (chaosScore > 18 && !miniBots[1].active) {
+      miniBots[1].active = true;
+    }
+
+    // 定期的な工場の蒸気パイプ湯気
+    steamTimer -= dt;
+    if (steamTimer <= 0) {
+      steamTimer = 85 + Math.random() * 70;
+      const sx = Math.random() < 0.5 ? 72 : 655;
+      const sy = sx < 100 ? 155 : 538;
+      if (sx > 100) {
+        audio.playSteam();
+        // パイプに乗っている目玉焼きも湯気でぷるんと揺れる
+        springTray.bounceVel -= 1.8;
+      }
+      for (let i = 0; i < 3; i++) {
+        steams.push({
+          x: sx + (Math.random() - 0.5) * 10,
+          y: sy,
+          vx: (Math.random() - 0.5) * 0.6,
+          vy: -0.8 - Math.random() * 0.8,
+          r: 8 + Math.random() * 9,
+          life: 1.0
+        });
+      }
+    }
+
+    for (let i = steams.length - 1; i >= 0; i--) {
+      const s = steams[i];
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.r += 0.22 * dt;
+      s.life -= 0.014 * dt;
+      if (s.life <= 0) steams.splice(i, 1);
+    }
+
+    for (const m of motes) {
+      m.y -= m.speed * dt;
+      m.x += Math.sin(globalTime * 1.5 + m.phase) * 0.18 * dt;
+      if (m.y < 30) m.y = 280;
+    }
+
+    // パンのスポーン管理
+    breadSpawnTimer -= dt;
+    if (breadSpawnTimer <= 0) {
+      const leftmost = breads[0];
+      const canSpawn = !leftmost || leftmost.x > (leftmost.type === 'giant' ? 255 : 225);
+      if (canSpawn) {
+        spawnNextBread();
+        breadSpawnTimer = 135 + Math.random() * 25;
+      } else {
+        breadSpawnTimer = 15;
+      }
+    }
+
+    // パンの更新＆後工程マシンのトリガー
+    let anyBreadUnderMayo = null;
+    for (let i = breads.length - 1; i >= 0; i--) {
+      const b = breads[i];
+      const rightNeighbor = i < breads.length - 1 ? breads[i + 1] : null;
+      b.update(dt, rightNeighbor);
+
+      // 機械1：レタス＆ハム等
+      if (b.type === 'giant') {
+        if (!b.trigM1 && b.x >= machines.m1.x - 32) {
+          b.trigM1 = true;
+          triggerMachine1(b);
+        }
+        if (!b.trigM1Extra && b.x >= machines.m1.x + 26) {
+          b.trigM1Extra = true;
+          triggerMachine1(b);
+        }
+      } else if (!b.trigM1 && b.x >= machines.m1.x - 8) {
+        b.trigM1 = true;
+        triggerMachine1(b);
+      }
+
+      // 機械2：ぷるぷるタマゴ
+      if (b.type === 'giant') {
+        if (!b.trigM2 && b.x >= machines.m2.x - 30) {
+          b.trigM2 = true;
+          triggerMachine2(b);
+        }
+        if (!b.trigM2Extra && b.x >= machines.m2.x + 26) {
+          b.trigM2Extra = true;
+          triggerMachine2(b);
+        }
+      } else if (!b.trigM2 && b.x >= machines.m2.x - 6) {
+        b.trigM2 = true;
+        triggerMachine2(b);
+      }
+
+      // 機械3：マヨネーズ範囲チェック
+      const margin = b.crust + 4;
+      if (machines.m3.x >= b.x - b.w * 0.5 + margin && machines.m3.x <= b.x + b.w * 0.5 - margin) {
+        anyBreadUnderMayo = b;
+      }
+
+      // 右端の出荷トンネルを抜けたパンを削除
+      if (b.x - b.w * 0.5 > 980) {
+        // もし指で触り中だったら解除
+        for (const [, st] of activeTouches) {
+          if (st.bread === b) st.mode = 'seeking';
+        }
+        breads.splice(i, 1);
+      }
+    }
+
+    // 機械アニメーション＆マヨネーズ連続絞り出し
+    machines.m1.anim = Math.max(0, machines.m1.anim - 0.045 * dt);
+    machines.m2.anim = Math.max(0, machines.m2.anim - 0.045 * dt);
+    machines.m1.lamp = Math.max(0, machines.m1.lamp - 0.025 * dt);
+    machines.m2.lamp = Math.max(0, machines.m2.lamp - 0.025 * dt);
+
+    // カオスが増えるほど機械がご機嫌にカタカタ揺れる
+    const livelySwing = 1 + chaosFactor * 2.4;
+    machines.m1.swing = Math.sin(globalTime * 6.5) * 0.025 * livelySwing;
+    machines.m2.swing = Math.cos(globalTime * 5.8 + 1) * 0.025 * livelySwing;
+
+    if (anyBreadUnderMayo) {
+      machines.m3.active = Math.min(1, machines.m3.active + 0.14 * dt);
+      machines.m3.lamp = 1.0;
+      const amp = (anyBreadUnderMayo.h * 0.5 - anyBreadUnderMayo.crust - 4) * (1 + chaosFactor * 0.18);
+      machines.m3.nozzleOffset = Math.sin(globalTime * 15) * amp;
+      audio.playMayoSqueeze();
+
+      // 一定間隔でマヨネーズ吐出
+      machines.m3.emitAcc = (machines.m3.emitAcc || 0) + dt;
+      while (machines.m3.emitAcc >= 1.7) {
+        machines.m3.emitAcc -= 1.7;
+        machines.m3.seq++;
+        const wx = machines.m3.x;
+        const wy = anyBreadUnderMayo.y + machines.m3.nozzleOffset;
+        const lx = wx - anyBreadUnderMayo.x;
+        const ly = wy - anyBreadUnderMayo.y;
+        const mayoColor = anyBreadUnderMayo.type === 'golden' ? '#fff0a6' : '#fff9dc';
+
+        if (anyBreadUnderMayo.sampleAtLocal(lx, ly) > 0) {
+          // パン（耳または残った白い部分）の上に綺麗に乗る
+          anyBreadUnderMayo.mayoPoints.push({
+            lx,
+            ly,
+            r: 5.2,
+            color: mayoColor,
+            seq: machines.m3.seq
+          });
+          machines.m3.prevFallingMayo = null;
+        } else {
+          // 真ん中が抜かれた穴！素通りして下の車輪や床へ垂れ落ちる！
+          machines.m3.prevFallingMayo = spawnFallingMayo(
+            wx,
+            wy + 6,
+            mayoColor,
+            machines.m3.prevFallingMayo,
+            (Math.random() - 0.5) * 0.4
+          );
+          chaosScore += 0.25;
+        }
+      }
+    } else {
+      machines.m3.active = Math.max(0, machines.m3.active - 0.08 * dt);
+      machines.m3.lamp = Math.max(0, machines.m3.lamp - 0.03 * dt);
+      machines.m3.nozzleOffset *= Math.pow(0.85, dt);
+      machines.m3.prevFallingMayo = null;
+    }
+
+    // 落下中の具材の物理＆穴判定・下部ギア・パイプ・床との衝突
+    for (let i = fallingIngredients.length - 1; i >= 0; i--) {
+      const ing = fallingIngredients[i];
+      ing.vy += 0.22 * dt;
+      ing.x += ing.vx * dt;
+      ing.y += ing.vy * dt;
+      ing.rot += ing.vrot * dt;
+
+      // 1. まだコンベア高さを通過していない場合：パンとの着地・穴抜け判定
+      if (!ing.passedBreadLine && ing.y >= 356) {
+        ing.passedBreadLine = true;
+        let landedOnBread = false;
+
+        for (let bi = 0; bi < breads.length; bi++) {
+          const b = breads[bi];
+          if (b.containsWorldPoint(ing.x, ing.y, 4)) {
+            const lx = ing.x - b.x;
+            const ly = ing.y - b.y;
+            const support = b.getSupportRatio(lx, ly, ing.r * 0.65);
+
+            if (support >= 0.36) {
+              // パンが残っているのでパンの上に載る！
+              b.toppings.push({
+                kind: ing.kind,
+                lx,
+                ly,
+                r: ing.r,
+                rot: ing.rot,
+                seed: ing.seed,
+                landBounce: 1.0
+              });
+              b.wobbleVel -= 0.09;
+              audio.playBounce(true);
+              landedOnBread = true;
+            } else {
+              // パンの真ん中が盗まれて穴になっている！！下へ貫通落下！
+              chaosScore += 1.6;
+              if (support > 0.08) {
+                // 耳に少しカスって傾きながら穴へ落ちる
+                ing.vx = (lx > 0 ? -0.9 : 0.9) + (Math.random() - 0.5) * 0.5;
+                ing.vy = 1.6;
+                ing.vrot = (lx > 0 ? -0.1 : 0.1);
+              } else {
+                ing.vx *= 0.25;
+              }
+            }
+            break;
+          }
+        }
+
+        if (landedOnBread) {
+          fallingIngredients.splice(i, 1);
+          continue;
+        }
+      }
+
+      // 2. コンベア下のギアとの衝突・巻き込み
+      if (ing.passedBreadLine) {
+        for (const g of gears) {
+          const dx = ing.x - g.x;
+          const dy = ing.y - g.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < g.r + ing.r * 0.45) {
+            audio.playBounce(false);
+            if (g.stuckItems.length < 5 && Math.random() < 0.42 && ing.bounces === 0) {
+              // ギアの歯に引っかかって一緒にぐるぐる回る！
+              const localAng = Math.atan2(dy, dx) - g.angle;
+              g.stuckItems.push({
+                kind: ing.kind,
+                r: ing.r * 0.92,
+                dist: g.r * 0.76,
+                localAng,
+                rot: ing.rot - g.angle,
+                seed: ing.seed
+              });
+              fallingIngredients.splice(i, 1);
+              ing.removed = true;
+              break;
+            } else {
+              // ギアに弾かれてコミカルに跳ねる
+              const nx = dx / (dist || 1);
+              const ny = dy / (dist || 1);
+              ing.x = g.x + nx * (g.r + ing.r * 0.48);
+              ing.y = g.y + ny * (g.r + ing.r * 0.48);
+              ing.vx = nx * 2.6 + g.speed * 45;
+              ing.vy = Math.min(-1.5, ny * 2.4);
+              ing.vrot = (Math.random() - 0.5) * 0.16;
+              ing.bounces++;
+            }
+          }
+        }
+        if (ing.removed) continue;
+
+        // 3. 蒸気パイプ＆バネ受け皿 (X=702, Y=552) との衝突
+        const trayY = springTray.y + springTray.bounceY;
+        if (Math.abs(ing.x - springTray.x) < springTray.w * 0.52 &&
+            ing.y >= trayY - 14 && ing.y <= trayY + 18 && ing.vy > 0) {
+          audio.playBounce(false);
+          springTray.bounceVel += 2.6;
+          springTray.tiltVel += (ing.x - springTray.x) * 0.0045;
+
+          if (Math.random() < 0.48 && ing.bounces === 0) {
+            // パイプ皿の上にぺちっと引っかかる（6個を超えたら一番古いのが滑り落ちる）
+            springTray.drapedItems.push({
+              kind: ing.kind,
+              ox: (ing.x - springTray.x) * 0.75,
+              r: ing.r * 0.95,
+              rot: (Math.random() - 0.5) * 0.4,
+              seed: ing.seed
+            });
+            if (springTray.drapedItems.length > 6) {
+              const pushed = springTray.drapedItems.shift();
+              spawnFallingIngredient(
+                pushed.kind,
+                springTray.x + pushed.ox + (springTray.tilt >= 0 ? 28 : -28),
+                trayY + 14,
+                springTray.tilt >= 0 ? 1.8 : -1.8,
+                1.0,
+                pushed.r,
+                pushed.rot,
+                true
+              );
+            }
+            fallingIngredients.splice(i, 1);
+            continue;
+          } else {
+            ing.vy = -2.2;
+            ing.vx += (ing.x >= springTray.x ? 2.2 : -2.2);
+            ing.bounces++;
+          }
+        }
+
+        // 4. お掃除ミニロボの頭にちょこんと乗っかる判定！
+        let caughtByBot = false;
+        for (const bot of miniBots) {
+          if (bot.active && bot.hats.length < 4 &&
+              Math.abs(ing.x - bot.x) < 26 &&
+              Math.abs(ing.y - (bot.y - 28 - bot.hats.length * 8)) < 18 &&
+              ing.vy > 0) {
+            bot.hats.push({ kind: ing.kind, r: ing.r * 0.85, seed: ing.seed, rot: (Math.random() - 0.5) * 0.3 });
+            bot.spin = 0.7;
+            audio.playBounce(true);
+            caughtByBot = true;
+            break;
+          }
+        }
+        if (caughtByBot) {
+          fallingIngredients.splice(i, 1);
+          continue;
+        }
+
+        // 5. 工場の床（蓄積山）に着地して永久に残る！
+        const floorY = getFloorHeightAt(ing.x);
+        if (ing.y >= floorY - 4) {
+          audio.playBounce(true);
+          const fmc = floorMessCanvas.getContext('2d');
+          fmc.save();
+          fmc.translate(ing.x - MESS_X, floorY - MESS_Y);
+          // 落ち影
+          fmc.fillStyle = 'rgba(20, 15, 10, 0.25)';
+          fmc.beginPath();
+          fmc.ellipse(2, 5, ing.r * 0.9, ing.r * 0.42, 0, 0, Math.PI * 2);
+          fmc.fill();
+          // 床に沿うよう少し平たく馴染ませて描画
+          fmc.scale(1.04, 0.68);
+          fmc.rotate(ing.rot * 0.4);
+          drawIngredientGraphic(fmc, ing.kind, ing.r, ing.seed, 0);
+          fmc.restore();
+
+          raiseFloorPile(ing.x, 3.2, 4);
+          fallingIngredients.splice(i, 1);
+        }
+      }
+    }
+
+    // 落下中のマヨネーズの更新（下の回転車輪・ギアへの絡みつき＆床への蓄積）
+    for (let i = fallingMayos.length - 1; i >= 0; i--) {
+      const m = fallingMayos[i];
+      m.vy = Math.min(5.2, m.vy + 0.14 * dt);
+      m.x += m.vx * dt;
+      m.y += m.vy * dt;
+
+      // マヨネーズ直下の回転車輪 (pulleys) に絡まる！
+      let hitWheel = false;
+      for (let pi = 0; pi < pulleys.length; pi++) {
+        const p = pulleys[pi];
+        const dx = m.x - p.x;
+        const dy = m.y - p.y;
+        const d = Math.hypot(dx, dy);
+        if (d < p.r + 5) {
+          // 車輪自身のオフスクリーンCanvasにマヨネーズを焼き付ける（車輪と一緒に回り続ける！）
+          const pc = p.canvas.getContext('2d');
+          const hc = p.canvas.width * 0.5;
+          const localA = Math.atan2(dy, dx) - p.angle;
+          const lr = Math.min(p.r - 2, d * 0.88);
+          pc.fillStyle = m.color;
+          pc.beginPath();
+          pc.arc(hc + Math.cos(localA) * lr, hc + Math.sin(localA) * lr, m.r * 1.15, 0, Math.PI * 2);
+          pc.fill();
+
+          // 時々2つの車輪の間に伸びるマヨネーズ糸を追加
+          if (Math.random() < 0.22) {
+            pulleyMayoStrands.push({
+              a0: Math.random() * Math.PI * 2,
+              a1: Math.random() * Math.PI * 2,
+              r0: pulleys[0].r * (0.6 + Math.random() * 0.35),
+              r1: pulleys[1].r * (0.6 + Math.random() * 0.35),
+              color: m.color,
+              thick: 3 + Math.random() * 2.5
+            });
+            if (pulleyMayoStrands.length > 26) pulleyMayoStrands.shift();
+          }
+
+          // 半分は車輪に巻き付き、半分は車輪の縁からさらに下へとろ〜っと垂れ落ちる！
+          if (Math.random() < 0.45) {
+            m.settled = true;
+            fallingMayos.splice(i, 1);
+            hitWheel = true;
+          } else {
+            m.x = p.x + (dx >= 0 ? 1 : -1) * (p.r + 3);
+            m.vx = (dx >= 0 ? 0.55 : -0.55) + (Math.random() - 0.5) * 0.3;
+            m.vy = 1.6;
+          }
+          break;
+        }
+      }
+      if (hitWheel) continue;
+
+      // ギアに垂れた場合（後からパンを抜いてマヨがギア上に落ちたときもギアに絡む！）
+      let hitGear = false;
+      for (const g of gears) {
+        const dx = m.x - g.x;
+        const dy = m.y - g.y;
+        const d = Math.hypot(dx, dy);
+        if (d < g.r + 4) {
+          const gc = g.canvas.getContext('2d');
+          const hc = g.canvas.width * 0.5;
+          const localA = Math.atan2(dy, dx) - g.angle;
+          const lr = Math.min(g.r - 4, d * 0.85);
+          gc.fillStyle = m.color;
+          gc.beginPath();
+          gc.arc(hc + Math.cos(localA) * lr, hc + Math.sin(localA) * lr, m.r * 1.2, 0, Math.PI * 2);
+          gc.fill();
+
+          if (Math.random() < 0.35) {
+            gearMayoStrands.push({
+              a0: Math.random() * Math.PI * 2,
+              a1: Math.random() * Math.PI * 2,
+              color: m.color,
+              thick: 3 + Math.random() * 2
+            });
+            if (gearMayoStrands.length > 22) gearMayoStrands.shift();
+          }
+          m.settled = true;
+          fallingMayos.splice(i, 1);
+          hitGear = true;
+          break;
+        }
+      }
+      if (hitGear) continue;
+
+      // 床のマヨネーズ山に着地して永久蓄積！
+      const floorY = getFloorHeightAt(m.x) + Math.sin(m.x * 0.25) * 2;
+      if (m.y >= floorY) {
+        const fmc = floorMessCanvas.getContext('2d');
+        const mx = m.x - MESS_X;
+        const my = floorY - MESS_Y;
+        // ぷっくり立体感のあるマヨネーズリボンとして床に焼き付け
+        fmc.fillStyle = 'rgba(175, 155, 100, 0.32)';
+        fmc.beginPath();
+        fmc.ellipse(mx + 1, my + 2.5, m.r * 1.55, m.r * 0.95, 0, 0, Math.PI * 2);
+        fmc.fill();
+
+        fmc.fillStyle = m.color;
+        fmc.beginPath();
+        fmc.ellipse(mx, my, m.r * 1.45, m.r * 0.9, 0, 0, Math.PI * 2);
+        fmc.fill();
+
+        fmc.fillStyle = 'rgba(255, 255, 255, 0.65)';
+        fmc.beginPath();
+        fmc.ellipse(mx - m.r * 0.35, my - m.r * 0.25, m.r * 0.5, m.r * 0.28, -0.3, 0, Math.PI * 2);
+        fmc.fill();
+
+        raiseFloorPile(m.x, 0.75, 2);
+        m.settled = true;
+        fallingMayos.splice(i, 1);
+      }
+    }
+
+    // ギア・プーリー・バネ皿・ミニロボの常時アニメーション
+    const jamWobble = gearMayoStrands.length > 0 ? Math.sin(globalTime * 18) * 0.006 * Math.min(1, gearMayoStrands.length / 10) : 0;
+    for (const g of gears) {
+      g.angle += (g.speed + jamWobble) * dt;
+    }
+    const pulleyWobble = pulleyMayoStrands.length > 0 ? Math.sin(globalTime * 20) * 0.008 * Math.min(1, pulleyMayoStrands.length / 10) : 0;
+    for (const p of pulleys) {
+      p.angle += (p.speed + pulleyWobble) * dt;
+    }
+
+    springTray.bounceVel -= springTray.bounceY * 0.18 * dt;
+    springTray.bounceVel *= Math.pow(0.84, dt);
+    springTray.bounceY += springTray.bounceVel * dt;
+
+    springTray.tiltVel -= springTray.tilt * 0.14 * dt;
+    springTray.tiltVel *= Math.pow(0.86, dt);
+    springTray.tilt = Math.max(-0.42, Math.min(0.42, springTray.tilt + springTray.tiltVel * dt));
+
+    // 床のお掃除ミニロボ更新
+    for (const bot of miniBots) {
+      if (!bot.active) continue;
+      bot.x += bot.vx * dt;
+      bot.wheelPhase += bot.vx * 0.15 * dt;
+      if (bot.x < 110) {
+        bot.x = 110;
+        bot.vx = Math.abs(bot.vx);
+        bot.dir = 1;
+      } else if (bot.x > 915) {
+        bot.x = 915;
+        bot.vx = -Math.abs(bot.vx);
+        bot.dir = -1;
+      }
+      const targetY = getFloorHeightAt(bot.x);
+      bot.y += (targetY - bot.y) * 0.25 * dt;
+
+      // マヨネーズや具が深い場所を通ると時々ツルッと可愛くスピン
+      if (FLOOR_BASE_Y - targetY > 14 && bot.spin <= 0 && Math.random() < 0.008 * dt) {
+        bot.spin = 1.0;
+      }
+      if (bot.spin > 0) {
+        bot.spin = Math.max(0, bot.spin - 0.03 * dt);
+      }
+    }
+
+    // コレクションへ飛んでいく「真ん中」の更新
+    for (let i = flyingPieces.length - 1; i >= 0; i--) {
+      const fp = flyingPieces[i];
+      fp.t += fp.speed * dt;
+      fp.popAnim = Math.max(0, fp.popAnim - 0.08 * dt);
+      if (fp.t >= 1) {
+        settlePieceIntoMountain(fp);
+        flyingPieces.splice(i, 1);
+      } else {
+        const e = 1 - Math.pow(1 - fp.t, 2.2);
+        fp.x = fp.sx + (fp.tx - fp.sx) * e;
+        fp.y = fp.sy + (fp.ty - fp.sy) * e - Math.sin(fp.t * Math.PI) * fp.arcHeight;
+        fp.rot = fp.targetRot * e;
+      }
+    }
+
+    // コレクション山のぷるぷる揺れ更新
+    for (let i = 0; i < settledPieces.length; i++) {
+      const sp = settledPieces[i];
+      if (Math.abs(sp.jiggle) > 0.001 || Math.abs(sp.jiggleVel) > 0.001) {
+        sp.jiggle += sp.jiggleVel * dt;
+        sp.jiggleVel -= sp.jiggle * 0.24 * dt;
+        sp.jiggleVel *= Math.pow(0.82, dt);
+      }
+    }
+
+    // パンくずパーティクル更新
+    for (let i = crumbsParticles.length - 1; i >= 0; i--) {
+      const cp = crumbsParticles[i];
+      cp.vy += 0.12 * dt;
+      cp.x += cp.vx * dt;
+      cp.y += cp.vy * dt;
+      cp.life -= 0.028 * dt;
+      if (cp.life <= 0) crumbsParticles.splice(i, 1);
+    }
+  }
+
+  // =========================================================
+  // 9. 描画パイプライン（工場背景・下部ギミック・コンベア・パン・機械・コレクション）
+  // =========================================================
+  function drawBackgroundAndWindows() {
+    // 画面全体のベース塗り（どんなiPad比率でも余白が自然に馴染む）
+    ctx.fillStyle = '#243342';
+    ctx.fillRect(0, 0, LW, LH);
+
+    // 工場の上部タイル壁
+    const wallGrad = ctx.createLinearGradient(0, 0, 0, 440);
+    wallGrad.addColorStop(0, '#2c3f52');
+    wallGrad.addColorStop(1, '#233241');
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(0, 0, COL_X, 440);
+
+    // 控えめなレンガ・タイル目地
+    ctx.strokeStyle = 'rgba(255,255,255,0.035)';
+    ctx.lineWidth = 1.5;
+    for (let y = 45; y < 430; y += 45) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(COL_X, y);
+      ctx.stroke();
+    }
+
+    // 工場の大きなアーチ窓2つ（空色がゆっくり呼吸するように変化）
+    const skyWarmth = 0.5 + 0.5 * Math.sin(globalTime * 0.18);
+    [205, 385].forEach((wx, idx) => {
+      const wy = 48;
+      const ww = 122;
+      const wh = 195;
+
+      // 窓外の空グラデーション
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(wx, wy + ww * 0.5, ww * 0.5, Math.PI, 0);
+      ctx.lineTo(wx + ww * 0.5, wy + wh);
+      ctx.lineTo(wx - ww * 0.5, wy + wh);
+      ctx.closePath();
+      ctx.clip();
+
+      const sg = ctx.createLinearGradient(wx, wy, wx, wy + wh);
+      sg.addColorStop(0, skyWarmth > 0.5 ? '#6fb3d2' : '#5e9ec4');
+      sg.addColorStop(1, '#f7d69c');
+      ctx.fillStyle = sg;
+      ctx.fillRect(wx - ww, wy, ww * 2, wh);
+
+      // 遠くのふわふわ雲
+      const cloudX = wx - 50 + ((globalTime * 8 + idx * 60) % 140);
+      ctx.fillStyle = 'rgba(255, 250, 240, 0.72)';
+      ctx.beginPath();
+      ctx.arc(cloudX, wy + 95, 20, 0, Math.PI * 2);
+      ctx.arc(cloudX + 18, wy + 92, 25, 0, Math.PI * 2);
+      ctx.arc(cloudX + 36, wy + 97, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // 窓格子と枠
+      ctx.strokeStyle = '#1b2836';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.arc(wx, wy + ww * 0.5, ww * 0.5, Math.PI, 0);
+      ctx.lineTo(wx + ww * 0.5, wy + wh);
+      ctx.lineTo(wx - ww * 0.5, wy + wh);
+      ctx.closePath();
+      ctx.stroke();
+
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(wx, wy);
+      ctx.lineTo(wx, wy + wh);
+      ctx.moveTo(wx - ww * 0.5, wy + wh * 0.56);
+      ctx.lineTo(wx + ww * 0.5, wy + wh * 0.56);
+      ctx.stroke();
+
+      // 窓から差し込む柔らかな光の筋（ゴッドレイ）
+      const raySway = Math.sin(globalTime * 0.45 + idx) * 18;
+      const rg = ctx.createLinearGradient(wx, wy + 40, wx + 90 + raySway, 350);
+      rg.addColorStop(0, 'rgba(255, 238, 190, 0.14)');
+      rg.addColorStop(1, 'rgba(255, 238, 190, 0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.moveTo(wx - ww * 0.45, wy + 55);
+      ctx.lineTo(wx + ww * 0.45, wy + 55);
+      ctx.lineTo(wx + ww * 0.9 + raySway, 350);
+      ctx.lineTo(wx - ww * 0.1 + raySway, 350);
+      ctx.closePath();
+      ctx.fill();
+    });
+
+    // 光の中のほこりきらめき
+    for (const m of motes) {
+      const alpha = 0.25 + 0.25 * Math.sin(globalTime * 3 + m.phase);
+      ctx.fillStyle = `rgba(255, 245, 200, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // コンベア下の機械室背景＆床
+    ctx.fillStyle = '#1c2834';
+    ctx.fillRect(0, 425, COL_X, 395);
+
+    // 左下のボイラータンクと文字なし圧力メーター（常時針がぴくぴく動く）
+    ctx.fillStyle = '#33485c';
+    ctx.strokeStyle = '#233342';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(145, 505, 150, 235, 28);
+    ctx.fill();
+    ctx.stroke();
+
+    // ボイラーのリベットと小窓（暖かい火の色）
+    ctx.fillStyle = '#253646';
+    ctx.beginPath();
+    ctx.roundRect(175, 635, 90, 44, 12);
+    ctx.fill();
+    const glow = 0.7 + 0.3 * Math.sin(ovenFlamePhase * 1.4);
+    ctx.fillStyle = `rgba(255, 150, 55, ${0.55 * glow})`;
+    ctx.beginPath();
+    ctx.roundRect(182, 642, 76, 30, 8);
+    ctx.fill();
+
+    // 文字なし圧力計メーター
+    const gx = 220, gy = 568, gr = 32;
+    ctx.fillStyle = '#f7f2e4';
+    ctx.strokeStyle = '#c89b54';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // 色分けアークのみ（数字なし）
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = '#6cc267';
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr - 8, Math.PI * 0.85, Math.PI * 1.55);
+    ctx.stroke();
+    ctx.strokeStyle = '#f4b942';
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr - 8, Math.PI * 1.55, Math.PI * 1.9);
+    ctx.stroke();
+    ctx.strokeStyle = '#e86850';
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr - 8, Math.PI * 1.9, Math.PI * 2.15);
+    ctx.stroke();
+
+    const chaosNeedle = Math.min(1, chaosScore / 70);
+    const needleAng = Math.PI * 1.05 + chaosNeedle * 1.8 + Math.sin(globalTime * 7) * (0.08 + chaosNeedle * 0.16);
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 2.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(gx, gy);
+    ctx.lineTo(gx + Math.cos(needleAng) * (gr - 10), gy + Math.sin(needleAng) * (gr - 10));
+    ctx.stroke();
+    ctx.fillStyle = '#d9534f';
+    ctx.beginPath();
+    ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 工場の床タイル
+    const fg = ctx.createLinearGradient(0, FLOOR_BASE_Y - 12, 0, LH);
+    fg.addColorStop(0, '#4f3b31');
+    fg.addColorStop(1, '#382820');
+    ctx.fillStyle = fg;
+    ctx.fillRect(0, FLOOR_BASE_Y - 8, COL_X, LH - FLOOR_BASE_Y + 8);
+    ctx.fillStyle = '#634b3f';
+    ctx.fillRect(0, FLOOR_BASE_Y - 8, COL_X, 6);
+
+    // ミニロボが出てくる小さなアーチ穴
+    [95, 922].forEach(hx => {
+      ctx.fillStyle = '#18120e';
+      ctx.beginPath();
+      ctx.arc(hx, FLOOR_BASE_Y - 4, 22, Math.PI, 0);
+      ctx.fill();
+      ctx.strokeStyle = '#75594a';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    });
+  }
+
+  function drawLowerMachineryAndMess() {
+    // コンベア支柱
+    ctx.fillStyle = '#2b3c4d';
+    [102, 458, 932].forEach(px => {
+      ctx.fillRect(px - 10, 418, 20, FLOOR_BASE_Y - 418);
+      ctx.fillStyle = '#3a4f63';
+      ctx.fillRect(px - 4, 418, 8, FLOOR_BASE_Y - 418);
+      ctx.fillStyle = '#2b3c4d';
+    });
+
+    // 1. 噛み合って回る2つの大きなギア
+    for (const g of gears) {
+      ctx.save();
+      ctx.translate(g.x, g.y);
+      ctx.rotate(g.angle);
+
+      // ギアの歯
+      ctx.fillStyle = g.color;
+      ctx.strokeStyle = g.rim;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      for (let t = 0; t < g.teeth; t++) {
+        const a = (t / g.teeth) * Math.PI * 2;
+        const step = (Math.PI * 2) / g.teeth;
+        ctx.lineTo(Math.cos(a) * (g.r - 6), Math.sin(a) * (g.r - 6));
+        ctx.lineTo(Math.cos(a + step * 0.18) * (g.r + 6), Math.sin(a + step * 0.18) * (g.r + 6));
+        ctx.lineTo(Math.cos(a + step * 0.52) * (g.r + 6), Math.sin(a + step * 0.52) * (g.r + 6));
+        ctx.lineTo(Math.cos(a + step * 0.7) * (g.r - 6), Math.sin(a + step * 0.7) * (g.r - 6));
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // ギア内側の肉抜き丸と軸
+      ctx.fillStyle = '#243444';
+      for (let k = 0; k < 4; k++) {
+        const ka = k * Math.PI * 0.5;
+        ctx.beginPath();
+        ctx.arc(Math.cos(ka) * g.r * 0.5, Math.sin(ka) * g.r * 0.5, g.r * 0.18, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#c89b54';
+      ctx.beginPath();
+      ctx.arc(0, 0, 11, 0, Math.PI * 2);
+      ctx.fill();
+
+      // ギアに焼き付いたマヨネーズ汚れ（一緒に回転！）
+      const hw = g.canvas.width * 0.5;
+      ctx.drawImage(g.canvas, -hw, -hw);
+
+      // ギアに引っかかって一緒に回っているハムやレタス
+      for (const item of g.stuckItems) {
+        ctx.save();
+        ctx.translate(Math.cos(item.localAng) * item.dist, Math.sin(item.localAng) * item.dist);
+        ctx.rotate(item.rot);
+        drawIngredientGraphic(ctx, item.kind, item.r, item.seed, globalTime * 4);
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    // ギアどうしの間に伸び縮みするマヨネーズ粘着糸
+    if (gearMayoStrands.length > 0) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (const s of gearMayoStrands) {
+        const g0 = gears[0], g1 = gears[1];
+        const x0 = g0.x + Math.cos(g0.angle + s.a0) * (g0.r * 0.78);
+        const y0 = g0.y + Math.sin(g0.angle + s.a0) * (g0.r * 0.78);
+        const x1 = g1.x + Math.cos(g1.angle + s.a1) * (g1.r * 0.78);
+        const y1 = g1.y + Math.sin(g1.angle + s.a1) * (g1.r * 0.78);
+        const sag = 10 + Math.hypot(x1 - x0, y1 - y0) * 0.18;
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = s.thick;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.quadraticCurveTo((x0 + x1) * 0.5, (y0 + y1) * 0.5 + sag, x1, y1);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 2. 蒸気パイプとバネ受け皿 (タマゴ機の真下)
+    const ty = springTray.y + springTray.bounceY;
+    // 横パイプ
+    ctx.strokeStyle = '#5e7387';
+    ctx.lineWidth = 14;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(645, 548);
+    ctx.lineTo(702, 548);
+    ctx.lineTo(702, FLOOR_BASE_Y - 8);
+    ctx.stroke();
+
+    // コイルバネ
+    ctx.strokeStyle = '#a8bac8';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    const springTop = ty + 6;
+    const springBot = 595;
+    for (let k = 0; k <= 6; k++) {
+      const sy = springTop + (k / 6) * (springBot - springTop);
+      const sx = springTray.x + (k % 2 === 0 ? -10 : 10);
+      if (k === 0) ctx.moveTo(springTray.x, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.stroke();
+
+    // 揺れる受け皿と上に引っかかった目玉焼き・具材
+    ctx.save();
+    ctx.translate(springTray.x, ty);
+    ctx.rotate(springTray.tilt);
+    ctx.fillStyle = '#c98a4b';
+    ctx.strokeStyle = '#8f5c28';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.roundRect(-springTray.w * 0.5, -7, springTray.w, 14, 7);
+    ctx.fill();
+    ctx.stroke();
+
+    for (let i = 0; i < springTray.drapedItems.length; i++) {
+      const di = springTray.drapedItems[i];
+      ctx.save();
+      ctx.translate(di.ox, -8 - i * 4.5);
+      ctx.rotate(di.rot);
+      ctx.scale(1.06, 0.72);
+      drawIngredientGraphic(ctx, di.kind, di.r, di.seed, globalTime * 6 + i);
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 3. マヨネーズ直下の2連ベルト車輪 (pulleys)
+    const p0 = pulleys[0], p1 = pulleys[1];
+    // 駆動ベルト
+    ctx.strokeStyle = '#384654';
+    ctx.lineWidth = 12;
+    ctx.beginPath();
+    ctx.moveTo(p0.x - p0.r * 0.8, p0.y + 10);
+    ctx.lineTo(p1.x - p1.r * 0.8, p1.y + 10);
+    ctx.moveTo(p0.x + p0.r * 0.8, p0.y - 10);
+    ctx.lineTo(p1.x + p1.r * 0.8, p1.y - 10);
+    ctx.stroke();
+
+    for (const p of pulleys) {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.angle);
+      ctx.fillStyle = '#5c7285';
+      ctx.strokeStyle = '#3e4f5e';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // スポーク
+      ctx.strokeStyle = '#8399ad';
+      ctx.lineWidth = 3.5;
+      for (let k = 0; k < 3; k++) {
+        const a = (k / 3) * Math.PI;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * (p.r - 5), Math.sin(a) * (p.r - 5));
+        ctx.lineTo(-Math.cos(a) * (p.r - 5), -Math.sin(a) * (p.r - 5));
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#d4a259';
+      ctx.beginPath();
+      ctx.arc(0, 0, 8, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 車輪にべったり巻き付いたマヨネーズ
+      const hw = p.canvas.width * 0.5;
+      ctx.drawImage(p.canvas, -hw, -hw);
+      ctx.restore();
+    }
+
+    // 2つの車輪に絡みついて伸び縮みするマヨネーズ糸
+    if (pulleyMayoStrands.length > 0) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (const s of pulleyMayoStrands) {
+        const x0 = p0.x + Math.cos(p0.angle + s.a0) * s.r0;
+        const y0 = p0.y + Math.sin(p0.angle + s.a0) * s.r0;
+        const x1 = p1.x + Math.cos(p1.angle + s.a1) * s.r1;
+        const y1 = p1.y + Math.sin(p1.angle + s.a1) * s.r1;
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = s.thick;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.quadraticCurveTo((x0 + x1) * 0.5 + 10, (y0 + y1) * 0.5 + 14, x1, y1);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 4. 床に永久蓄積した具材とマヨネーズの山！
+    ctx.drawImage(floorMessCanvas, MESS_X, MESS_Y);
+
+    // 5. 床を走るお掃除ミニロボ
+    for (const bot of miniBots) {
+      if (!bot.active) continue;
+      ctx.save();
+      ctx.translate(bot.x, bot.y - 4);
+      if (bot.spin > 0) {
+        ctx.translate(0, -Math.sin(bot.spin * Math.PI) * 14);
+        ctx.rotate(bot.spin * Math.PI * 4 * bot.dir);
+      }
+      ctx.scale(bot.dir, 1);
+
+      // 車輪
+      ctx.fillStyle = '#2b2b2b';
+      [-12, 12].forEach(wx => {
+        ctx.beginPath();
+        ctx.arc(wx, -4, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      // ぜんまいネジ
+      ctx.strokeStyle = '#e0b860';
+      ctx.lineWidth = 2.5;
+      const keyScale = Math.abs(Math.cos(bot.wheelPhase * 2));
+      ctx.beginPath();
+      ctx.moveTo(-20, -18);
+      ctx.lineTo(-27, -20);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(-29, -20, 4, 7 * keyScale + 1.5, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 丸っこいボディ
+      ctx.fillStyle = bot.color;
+      ctx.strokeStyle = '#23313d';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(0, -12, 20, Math.PI, 0);
+      ctx.lineTo(20, -5);
+      ctx.lineTo(-20, -5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 前方の小さなブラシ
+      const brushWag = Math.sin(globalTime * 22) * 3;
+      ctx.strokeStyle = '#f2d98d';
+      ctx.lineWidth = 2.5;
+      for (let b = -1; b <= 1; b++) {
+        ctx.beginPath();
+        ctx.moveTo(19, -7);
+        ctx.lineTo(27, -3 + b * 2.5 + brushWag * 0.3);
+        ctx.stroke();
+      }
+
+      // キョロキョロ目玉
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(9, -16, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#1f2933';
+      ctx.beginPath();
+      ctx.arc(10.5, -16 + (bot.spin > 0 ? 1.5 : 0), 2.7, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 頭の上に乗っかった具材の帽子！
+      for (let hi = 0; hi < bot.hats.length; hi++) {
+        const h = bot.hats[hi];
+        ctx.save();
+        ctx.translate(0, -32 - hi * 7);
+        ctx.rotate(h.rot);
+        ctx.scale(0.95, 0.62);
+        drawIngredientGraphic(ctx, h.kind, h.r, h.seed, globalTime * 5);
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    // 6. コンベア下へ抜けて落下中のマヨネーズ（とろ〜り繋がる紐＆雫）
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (const m of fallingMayos) {
+      if (m.y < 365) continue;
+      if (m.prev && !m.prev.settled && Math.hypot(m.x - m.prev.x, m.y - m.prev.y) < 58) {
+        ctx.strokeStyle = m.color;
+        ctx.lineWidth = m.r * 1.75;
+        ctx.beginPath();
+        ctx.moveTo(m.prev.x, m.prev.y);
+        ctx.lineTo(m.x, m.y);
+        ctx.stroke();
+      }
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 7. コンベア下へ抜けて落下中の具材
+    for (const ing of fallingIngredients) {
+      if (!ing.passedBreadLine) continue;
+      ctx.save();
+      ctx.translate(ing.x, ing.y);
+      ctx.rotate(ing.rot);
+      drawIngredientGraphic(ctx, ing.kind, ing.r, ing.seed, globalTime * 7);
+      ctx.restore();
+    }
+  }
+
+  function drawConveyorBelt() {
+    // パンの両端（耳）を支え、真ん中がスリット状になっている2レール式コンベア
+    // （穴が空いたパンから真下へ具やマヨネーズが落ちるのが視覚的に自然に見える設計）
+    const x0 = 65;
+    const x1 = 956;
+
+    // 回転ローラー列（真ん中の隙間から下の機械が透けて見える）
+    for (let rx = x0 + 18; rx < x1; rx += 36) {
+      const sx = rx + (conveyorOffset % 36) - 18;
+      if (sx < x0 || sx > x1) continue;
+      ctx.strokeStyle = '#47596b';
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(sx, 302);
+      ctx.lineTo(sx, 418);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#697e94';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sx - 1, 302);
+      ctx.lineTo(sx - 1, 418);
+      ctx.stroke();
+    }
+
+    // 奥側ベルトレール (Y: 292〜312) と 手前側ベルトレール (Y: 408〜430)
+    [292, 408].forEach((ry, idx) => {
+      const rh = idx === 0 ? 18 : 22;
+      ctx.fillStyle = '#364554';
+      ctx.fillRect(x0, ry, x1 - x0, rh);
+
+      // 流れるベルトの目印ステッチ
+      ctx.fillStyle = '#53677a';
+      for (let bx = x0 - 36 + conveyorOffset; bx < x1; bx += 36) {
+        if (bx >= x0 && bx <= x1 - 10) {
+          ctx.fillRect(bx, ry + 3, 12, rh - 6);
+        }
+      }
+
+      // 金属フレーム縁
+      ctx.fillStyle = idx === 0 ? '#778da3' : '#61768c';
+      ctx.fillRect(x0, idx === 0 ? ry : ry + rh - 5, x1 - x0, 5);
+    });
+
+    // コンベア端のプーリーローラー
+    [95, 310, 535, 698, 848, 938].forEach(wx => {
+      ctx.save();
+      ctx.translate(wx, 424);
+      ctx.fillStyle = '#8fa4b8';
+      ctx.strokeStyle = '#2d3b47';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.rotate(conveyorOffset * 0.14);
+      ctx.strokeStyle = '#2d3b47';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-8, 0);
+      ctx.lineTo(8, 0);
+      ctx.moveTo(0, -8);
+      ctx.lineTo(0, 8);
+      ctx.stroke();
+      ctx.restore();
+    });
+  }
+
+  function drawOvenAndExit() {
+    // 左端のレンガ造りパン焼きオーブン（パンの上に被さる前面アーチ）
+    const ox = -6;
+    const oy = 180;
+    const ow = 104;
+    const oh = 262;
+
+    // 煙突パイプ
+    ctx.fillStyle = '#4c5f70';
+    ctx.fillRect(46, 0, 34, 190);
+    ctx.fillStyle = '#62798d';
+    ctx.fillRect(40, 138, 46, 12);
+
+    // オーブン本体レンガ
+    const og = ctx.createLinearGradient(ox, oy, ox + ow, oy);
+    og.addColorStop(0, '#964734');
+    og.addColorStop(0.75, '#b55b43');
+    og.addColorStop(1, '#7d3827');
+    ctx.fillStyle = og;
+    ctx.beginPath();
+    ctx.roundRect(ox, oy, ow, oh, [0, 26, 10, 0]);
+    ctx.fill();
+    ctx.strokeStyle = '#572519';
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    // オーブン出口の暖かい炎のゆらめき
+    const flicker = 0.8 + 0.2 * Math.sin(ovenFlamePhase * 2.1);
+    const fg = ctx.createRadialGradient(ow - 12, 358, 6, ow - 8, 358, 72);
+    fg.addColorStop(0, `rgba(255, 225, 120, ${0.95 * flicker})`);
+    fg.addColorStop(0.55, `rgba(255, 135, 45, ${0.75 * flicker})`);
+    fg.addColorStop(1, 'rgba(255, 110, 30, 0)');
+    ctx.fillStyle = fg;
+    ctx.beginPath();
+    ctx.ellipse(ow - 4, 358, 22, 68, 0, -Math.PI * 0.5, Math.PI * 0.5);
+    ctx.fill();
+
+    // パタパタ揺れる耐熱のれんフラップ
+    let flapPush = 0;
+    for (const b of breads) {
+      if (b.x < 145) flapPush = Math.max(flapPush, (145 - b.x) / 75);
+    }
+    ctx.save();
+    ctx.translate(ow - 3, 286);
+    ctx.rotate(-Math.min(0.85, flapPush * 0.75 + Math.sin(globalTime * 3) * 0.03));
+    ctx.fillStyle = '#d9a44e';
+    ctx.strokeStyle = '#875e1c';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(-4, 0, 10, 82, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // 真鍮の飾りプレート（文字なし）
+    ctx.fillStyle = '#e0b35a';
+    ctx.strokeStyle = '#8f6720';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(48, 232, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // 食パンアイコンの刻印（絵だけ）
+    ctx.fillStyle = '#9c6e21';
+    drawRoundedSquareBread(ctx, 48, 233, 18, 17, 4);
+    ctx.fill();
+
+    // 右端の出荷シュート口（コンベア終点 X=934〜958）
+    ctx.fillStyle = '#384b5e';
+    ctx.strokeStyle = '#22303d';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(928, 268, 32, 168, [12, 0, 0, 12]);
+    ctx.fill();
+    ctx.stroke();
+
+    // 出荷のれん
+    let exitPush = 0;
+    for (const b of breads) {
+      if (b.x > 885) exitPush = Math.max(exitPush, Math.sin(Math.min(1, (b.x - 885) / 65) * Math.PI));
+    }
+    ctx.save();
+    ctx.translate(932, 282);
+    ctx.rotate(-exitPush * 0.65);
+    ctx.fillStyle = '#c95b50';
+    ctx.beginPath();
+    ctx.roundRect(-3, 0, 8, 132, 3);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawUpperMachines() {
+    // 天井の横渡しビーム
+    ctx.fillStyle = '#2a3a4a';
+    ctx.fillRect(465, 0, 465, 28);
+    ctx.fillStyle = '#3d5266';
+    ctx.fillRect(465, 22, 465, 7);
+
+    // --- 機械1：レタス＆ハム ポットン機 (X = 535) ---
+    {
+      const m = machines.m1;
+      const sq = Math.sin(m.anim * Math.PI);
+      ctx.save();
+      ctx.translate(m.x, 26);
+      ctx.rotate(m.swing);
+
+      // 蛇腹パイプ
+      const neckH = 95 + sq * 22;
+      ctx.fillStyle = '#53687d';
+      for (let y = 0; y < neckH; y += 16) {
+        ctx.beginPath();
+        ctx.roundRect(-18, y, 36, 13, 6);
+        ctx.fill();
+      }
+
+      // ガラスの具材ストッカー（中にレタスとハムが見える！）
+      ctx.translate(0, neckH);
+      ctx.fillStyle = 'rgba(215, 240, 255, 0.28)';
+      ctx.strokeStyle = '#8aa4bd';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(-38, 0, 76, 78, 14);
+      ctx.fill();
+      ctx.stroke();
+
+      // ストッカー内の具材プレビュー
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(-35, 3, 70, 72, 11);
+      ctx.clip();
+      for (let k = 0; k < 4; k++) {
+        ctx.save();
+        ctx.translate((k % 2 === 0 ? -4 : 4), 56 - k * 14);
+        ctx.scale(0.95, 0.42);
+        drawIngredientGraphic(ctx, k % 2 === 0 ? 'lettuce' : 'ham', 28, k, 0);
+        ctx.restore();
+      }
+      ctx.restore();
+
+      // 下部ラッパ型ディスペンサー口
+      ctx.fillStyle = '#5fb075';
+      ctx.strokeStyle = '#3b784c';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-30, 76);
+      ctx.lineTo(30, 76);
+      ctx.lineTo(40 + sq * 5, 108);
+      ctx.lineTo(-40 - sq * 5, 108);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // センサーランプ（真ん中が無いことに気づかず元気に緑点灯！）
+      ctx.fillStyle = m.lamp > 0.1 ? '#7dff8a' : '#3a6e42';
+      ctx.beginPath();
+      ctx.arc(0, -10, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // --- 機械2：ぷるぷるタマゴ機 (X = 698) ---
+    {
+      const m = machines.m2;
+      const sq = Math.sin(m.anim * Math.PI);
+      ctx.save();
+      ctx.translate(m.x, 26);
+      ctx.rotate(m.swing);
+
+      // 伸縮ロッド
+      const dropY = sq * 32;
+      ctx.fillStyle = '#788fa3';
+      ctx.fillRect(-9, 0, 18, 95 + dropY);
+
+      // タマゴ型の黄色いボディタンク
+      ctx.translate(0, 95 + dropY);
+      const tg = ctx.createRadialGradient(-10, 22, 6, 0, 35, 48);
+      tg.addColorStop(0, '#ffe885');
+      tg.addColorStop(1, '#e8a825');
+      ctx.fillStyle = tg;
+      ctx.strokeStyle = '#a87010';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(0, 38, 38, 46, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // パカッと左右に開くクロー（爪）
+      const openAng = sq * 0.55;
+      [-1, 1].forEach(dir => {
+        ctx.save();
+        ctx.translate(dir * 22, 76);
+        ctx.rotate(-dir * openAng);
+        ctx.fillStyle = '#d4e0eb';
+        ctx.strokeStyle = '#5c7082';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.quadraticCurveTo(dir * 14, 18, dir * 2, 34);
+        ctx.quadraticCurveTo(-dir * 4, 18, 0, 0);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      // ランプ
+      ctx.fillStyle = m.lamp > 0.1 ? '#ffe761' : '#7a6821';
+      ctx.beginPath();
+      ctx.arc(0, 18, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // --- 機械3：うねうねマヨネーズ機 (X = 848) ---
+    {
+      const m = machines.m3;
+      ctx.save();
+      ctx.translate(m.x, 26);
+      ctx.rotate(Math.sin(globalTime * 7) * 0.02 + m.nozzleOffset * 0.002);
+
+      // アーム
+      const armExtend = m.active * 18;
+      ctx.fillStyle = '#647b8f';
+      ctx.fillRect(-12, 0, 24, 72 + armExtend);
+
+      // ぷっくり逆さマヨネーズボトルタンク
+      ctx.translate(0, 72 + armExtend);
+      const squeezeX = 1 + Math.sin(globalTime * 22) * 0.045 * m.active;
+      const squeezeY = 1 - Math.sin(globalTime * 22) * 0.045 * m.active;
+      ctx.scale(squeezeX, squeezeY);
+
+      const bg = ctx.createLinearGradient(-36, 0, 36, 0);
+      bg.addColorStop(0, '#f3ebd3');
+      bg.addColorStop(0.4, '#fffdf5');
+      bg.addColorStop(1, '#dfd3b2');
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = '#b5a47e';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-26, 0);
+      ctx.quadraticCurveTo(-40, 48, -22, 92);
+      ctx.lineTo(22, 92);
+      ctx.quadraticCurveTo(40, 48, 26, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 赤い飾りライン（文字なし網目マーク風ダイヤ1個）
+      ctx.fillStyle = '#e35646';
+      ctx.beginPath();
+      ctx.moveTo(0, 30);
+      ctx.lineTo(13, 46);
+      ctx.lineTo(0, 62);
+      ctx.lineTo(-13, 46);
+      ctx.closePath();
+      ctx.fill();
+
+      // うねうね首を振る赤い星口ノズルキャップ
+      const swingX = m.nozzleOffset * 0.25;
+      ctx.fillStyle = '#e35646';
+      ctx.strokeStyle = '#a33124';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(-18, 92);
+      ctx.lineTo(18, 92);
+      ctx.lineTo(8 + swingX, 120);
+      ctx.lineTo(-8 + swingX, 120);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // ノズル先端からコンベア上の着地点へ伸びているマヨネーズの絞り筋
+      if (m.active > 0.35) {
+        ctx.restore();
+        ctx.save();
+        const nozzleTipX = m.x + swingX;
+        const nozzleTipY = 26 + 72 + armExtend + 118;
+        const targetY = 360 + m.nozzleOffset;
+        ctx.strokeStyle = '#fff9dc';
+        ctx.lineWidth = 8.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(nozzleTipX, nozzleTipY);
+        ctx.quadraticCurveTo(m.x + swingX * 1.4, (nozzleTipY + targetY) * 0.5, m.x, targetY);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawActiveCarvingHintsAndParticles() {
+    // 最初のパンで、まだ1回もくり抜いていないときだけ、白い真ん中に優しい光の波紋を浮かべる（文字なしアフォーダンス）
+    if (!hasStolenOnce && breads.length > 0 && activeTouches.size === 0) {
+      const b = breads[breads.length - 1];
+      if (b.x > 130 && b.x < 520) {
+        const pulse = (globalTime * 1.1) % 1;
+        ctx.save();
+        ctx.strokeStyle = `rgba(255, 225, 130, ${(1 - pulse) * 0.65})`;
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, 14 + pulse * 30, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 指でなぞり中のリアルタイムちぎれ線（ふわふわの切れ目）
+    for (const [, st] of activeTouches) {
+      if (st.mode === 'carving' && st.bread && st.points.length > 1) {
+        const b = st.bread;
+        ctx.save();
+        ctx.translate(b.x, b.y);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        // ちぎれ溝の影
+        ctx.strokeStyle = b.type === 'golden' ? 'rgba(185, 130, 30, 0.55)' : 'rgba(175, 150, 115, 0.55)';
+        ctx.lineWidth = 9;
+        ctx.setLineDash([8, 7]);
+        ctx.beginPath();
+        ctx.moveTo(st.points[0].x, st.points[0].y);
+        for (let i = 1; i < st.points.length; i++) {
+          ctx.lineTo(st.points[i].x, st.points[i].y);
+        }
+        ctx.stroke();
+
+        // 浮き上がる白いふわふわハイライト
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(st.points[0].x, st.points[0].y - 1.5);
+        for (let i = 1; i < st.points.length; i++) {
+          ctx.lineTo(st.points[i].x, st.points[i].y - 1.5);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // コンベアの上空にある（まだパンに到達していない）具材
+    for (const ing of fallingIngredients) {
+      if (ing.passedBreadLine) continue;
+      ctx.save();
+      ctx.translate(ing.x, ing.y);
+      ctx.rotate(ing.rot);
+      drawIngredientGraphic(ctx, ing.kind, ing.r, ing.seed, globalTime * 6);
+      ctx.restore();
+    }
+
+    // パンくずパーティクル
+    for (const cp of crumbsParticles) {
+      ctx.fillStyle = cp.color;
+      ctx.globalAlpha = Math.max(0, cp.life);
+      ctx.beginPath();
+      ctx.arc(cp.x, cp.y, cp.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // 工場の湯気
+    for (const s of steams) {
+      ctx.fillStyle = `rgba(245, 250, 255, ${s.life * 0.32})`;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawCollectionZone() {
+    // 右端の「食べた真ん中」コレクション置き場（暖かい木の棚＆赤いギンガムチェック風クロス）
+    const cg = ctx.createLinearGradient(COL_X, 0, LW, 0);
+    cg.addColorStop(0, '#3e2723');
+    cg.addColorStop(0.12, '#4e322c');
+    cg.addColorStop(1, '#3a231e');
+    ctx.fillStyle = cg;
+    ctx.fillRect(COL_X, 0, COL_W, LH);
+
+    // 優しいスポットライトが山を照らす
+    const spot = ctx.createRadialGradient(COL_X + COL_W * 0.5, 420, 30, COL_X + COL_W * 0.5, 450, 390);
+    spot.addColorStop(0, 'rgba(255, 232, 185, 0.18)');
+    spot.addColorStop(1, 'rgba(255, 232, 185, 0)');
+    ctx.fillStyle = spot;
+    ctx.fillRect(COL_X, 0, COL_W, LH);
+
+    // 工場との仕切り木柱
+    ctx.fillStyle = '#6d4c3d';
+    ctx.fillRect(COL_X - 4, 0, 10, LH);
+    ctx.fillStyle = '#8c6451';
+    ctx.fillRect(COL_X - 2, 0, 4, LH);
+
+    // 下部のテーブルと赤いチェッククロス＆木製バスケット皿（背面）
+    ctx.fillStyle = '#8f2d2d';
+    ctx.fillRect(COL_X + 6, COL_BASKET_Y + 6, COL_W - 6, LH - COL_BASKET_Y - 6);
+    ctx.fillStyle = 'rgba(255, 235, 225, 0.16)';
+    for (let gx = COL_X + 10; gx < LW; gx += 28) {
+      ctx.fillRect(gx, COL_BASKET_Y + 6, 14, LH - COL_BASKET_Y - 6);
+    }
+    ctx.fillRect(COL_X + 6, COL_BASKET_Y + 24, COL_W - 6, 14);
+    ctx.fillRect(COL_X + 6, COL_BASKET_Y + 52, COL_W - 6, 14);
+
+    // お皿の奥側リム
+    ctx.fillStyle = '#a36a3e';
+    ctx.strokeStyle = '#6e4322';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(COL_X + COL_W * 0.5 + 2, COL_BASKET_Y, 96, 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 焼き付け済みのコレクション土台レイヤー
+    ctx.drawImage(collectionBaseCanvas, COL_X, 0);
+
+    // ぷるぷる揺れる「食べた真ん中」コレクションの山！
+    for (let i = 0; i < settledPieces.length; i++) {
+      const sp = settledPieces[i];
+      ctx.save();
+      ctx.translate(sp.x, sp.y);
+      ctx.rotate(sp.rot + sp.jiggle * 0.18);
+      const sx = 1 + sp.jiggle * 0.22;
+      const sy = 1 - sp.jiggle * 0.22;
+      ctx.scale(sx, sy);
+
+      // 柔らかい影
+      ctx.fillStyle = 'rgba(35, 20, 10, 0.18)';
+      ctx.beginPath();
+      ctx.ellipse(2, 6, sp.w * 0.38, sp.h * 0.24, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.drawImage(sp.sprite, -sp.w * 0.5, -sp.h * 0.5);
+      ctx.restore();
+    }
+
+    // お皿の手前側バスケット縁（山の下部をしっかり受け止める）
+    ctx.fillStyle = '#c4834e';
+    ctx.strokeStyle = '#784a25';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(COL_X + COL_W * 0.5 + 2, COL_BASKET_Y - 4, 96, 0.08 * Math.PI, 0.92 * Math.PI);
+    ctx.lineTo(COL_X + COL_W * 0.5 - 78, COL_BASKET_Y + 26);
+    ctx.quadraticCurveTo(COL_X + COL_W * 0.5 + 2, COL_BASKET_Y + 42, COL_X + COL_W * 0.5 + 82, COL_BASKET_Y + 26);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 指で引っ張って運んでいる最中の「真ん中」
+    for (const [, st] of activeTouches) {
+      if (st.mode === 'carrying' && st.carriedPiece) {
+        const p = st.carriedPiece;
+        ctx.save();
+        ctx.translate(st.carryX, st.carryY);
+        ctx.scale(1.12, 1.12);
+        ctx.fillStyle = 'rgba(0,0,0,0.22)';
+        ctx.beginPath();
+        ctx.ellipse(4, 14, p.w * 0.36, p.h * 0.24, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.drawImage(p.sprite, -p.w * 0.5, -p.h * 0.5);
+        ctx.restore();
+      }
+    }
+
+    // パンから山へ飛んでいる最中の「真ん中」
+    for (const fp of flyingPieces) {
+      ctx.save();
+      ctx.translate(fp.x, fp.y);
+      ctx.rotate(fp.rot);
+      const sc = 1 + Math.sin(fp.t * Math.PI) * 0.18 + fp.popAnim * 0.16;
+      ctx.scale(sc, sc);
+      ctx.drawImage(fp.sprite, -fp.w * 0.5, -fp.h * 0.5);
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // 10. メインループ
+  // =========================================================
+  let lastTime = performance.now();
+
+  function frame(now) {
+    const elapsed = now - lastTime;
+    lastTime = now;
+    const dt = Math.max(0.2, Math.min(2.4, elapsed / 16.667));
+
+    updateSimulation(dt);
+
+    // 画面クリア＆スケーリング描画
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#243342';
+    ctx.fillRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    // レイヤー順に描画
+    drawBackgroundAndWindows();
+    drawLowerMachineryAndMess();
+    drawConveyorBelt();
+
+    // コンベア上のパン（左から右へ）
+    for (let i = 0; i < breads.length; i++) {
+      breads[i].draw(ctx, globalTime);
+    }
+
+    drawOvenAndExit();
+    drawUpperMachines();
+    drawActiveCarvingHintsAndParticles();
+    drawCollectionZone();
+
+    ctx.restore();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
