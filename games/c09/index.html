@@ -1,0 +1,2843 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title></title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #e9d7be;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // Logical stage size optimized for iPad landscape
+  const STAGE_W = 1200;
+  const STAGE_H = 820;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    canvas.width = Math.round(ww * dpr);
+    canvas.height = Math.round(wh * dpr);
+    viewScale = Math.min(ww / STAGE_W, wh / STAGE_H);
+    viewOffsetX = (ww - STAGE_W * viewScale) * 0.5;
+    viewOffsetY = (wh - STAGE_H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function screenToStage(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // =========================================================
+  // Gentle WebAudio Synthesizer (Low volume, warm lowpass only)
+  // =========================================================
+  const Sound = (() => {
+    let actx = null;
+    let master = null;
+    let noiseBuf = null;
+    let lastDripTime = 0;
+    let lastSmearTime = 0;
+    let lastPatTime = 0;
+    let patToggle = 0;
+
+    function ensure() {
+      if (!actx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return false;
+        actx = new AC();
+        const filter = actx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 1850;
+        filter.Q.value = 0.5;
+
+        master = actx.createGain();
+        master.gain.value = 0.16;
+        master.connect(filter);
+        filter.connect(actx.destination);
+
+        // Soft pink-ish filtered noise buffer for gentle fabric sounds
+        const len = actx.sampleRate * 1.2;
+        noiseBuf = actx.createBuffer(1, len, actx.sampleRate);
+        const data = noiseBuf.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0;
+        for (let i = 0; i < len; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.997 * b0 + white * 0.029;
+          b1 = 0.985 * b1 + white * 0.032;
+          b2 = 0.950 * b2 + white * 0.048;
+          data[i] = (b0 + b1 + b2 + white * 0.018) * 1.6;
+        }
+      }
+      if (actx.state === 'suspended') {
+        actx.resume().catch(() => {});
+      }
+      return true;
+    }
+
+    function unlock() {
+      if (!ensure()) return;
+      try {
+        const b = actx.createBuffer(1, 1, 22050);
+        const s = actx.createBufferSource();
+        s.buffer = b;
+        s.connect(master);
+        s.start(0);
+      } catch (e) {}
+    }
+
+    function playFabricNoise(freq, q, dur, peakGain, attack = 0.04) {
+      if (!ensure() || !noiseBuf) return;
+      const now = actx.currentTime;
+      const src = actx.createBufferSource();
+      src.buffer = noiseBuf;
+      src.playbackRate.value = 0.85 + Math.random() * 0.25;
+
+      const bp = actx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(freq, now);
+      bp.Q.value = q;
+
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(peakGain, now + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(master);
+      src.start(now, Math.random() * 0.4, dur + 0.05);
+    }
+
+    function scoop() {
+      if (!ensure()) return;
+      const now = actx.currentTime;
+      const osc = actx.createOscillator();
+      const g = actx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(195, now);
+      osc.frequency.exponentialRampToValueAtTime(315, now + 0.16);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.18, now + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(now);
+      osc.stop(now + 0.22);
+    }
+
+    function drip() {
+      if (!ensure()) return;
+      const now = actx.currentTime;
+      if (now - lastDripTime < 0.11) return;
+      lastDripTime = now;
+
+      const osc = actx.createOscillator();
+      const g = actx.createGain();
+      osc.type = 'sine';
+      const base = 185 + Math.random() * 75;
+      osc.frequency.setValueAtTime(base, now);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.24, now + 0.09);
+
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.075, now + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+
+      osc.connect(g);
+      g.connect(master);
+      osc.start(now);
+      osc.stop(now + 0.14);
+    }
+
+    function smear() {
+      if (!ensure()) return;
+      const now = actx.currentTime;
+      if (now - lastSmearTime < 0.15) return;
+      lastSmearTime = now;
+
+      const osc = actx.createOscillator();
+      const g = actx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(150 + Math.random() * 40, now);
+      osc.frequency.linearRampToValueAtTime(200 + Math.random() * 40, now + 0.11);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.06, now + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(now);
+      osc.stop(now + 0.15);
+    }
+
+    function cover() {
+      playFabricNoise(320, 0.75, 0.42, 0.24, 0.09);
+    }
+
+    function pat() {
+      if (!ensure()) return;
+      const now = actx.currentTime;
+      if (now - lastPatTime < 0.075) return;
+      lastPatTime = now;
+      patToggle = 1 - patToggle;
+
+      const osc = actx.createOscillator();
+      const g = actx.createGain();
+      osc.type = 'sine';
+      const startF = patToggle ? 142 : 128;
+      osc.frequency.setValueAtTime(startF, now);
+      osc.frequency.exponentialRampToValueAtTime(66, now + 0.12);
+
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.24, now + 0.014);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
+
+      osc.connect(g);
+      g.connect(master);
+      osc.start(now);
+      osc.stop(now + 0.17);
+
+      playFabricNoise(260, 0.9, 0.11, 0.11, 0.015);
+    }
+
+    function rested() {
+      if (!ensure()) return;
+      const now = actx.currentTime;
+      const notes = [261.63, 329.63, 392.0, 523.25];
+      notes.forEach((f, idx) => {
+        const t = now + idx * 0.11;
+        const osc = actx.createOscillator();
+        const g = actx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.10, t + 0.06);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 1.05);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(t);
+        osc.stop(t + 1.1);
+      });
+    }
+
+    function sparkleMatch() {
+      if (!ensure()) return;
+      const now = actx.currentTime;
+      const notes = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+      notes.forEach((f, idx) => {
+        const t = now + idx * 0.10;
+        const osc = actx.createOscillator();
+        const g = actx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.085, t + 0.035);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.85);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(t);
+        osc.stop(t + 0.9);
+      });
+    }
+
+    function fold() {
+      playFabricNoise(300, 0.85, 0.22, 0.17, 0.03);
+    }
+
+    function stackLand() {
+      if (!ensure()) return;
+      const now = actx.currentTime;
+      const osc = actx.createOscillator();
+      const g = actx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(112, now);
+      osc.frequency.exponentialRampToValueAtTime(58, now + 0.16);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.20, now + 0.018);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.19);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(now);
+      osc.stop(now + 0.21);
+      playFabricNoise(240, 0.9, 0.16, 0.14, 0.02);
+    }
+
+    function spawnFuton() {
+      playFabricNoise(350, 0.7, 0.32, 0.19, 0.05);
+    }
+
+    return {
+      unlock, scoop, drip, smear, cover, pat, rested,
+      sparkleMatch, fold, stackLand, spawnFuton
+    };
+  })();
+
+  // =========================================================
+  // Quilt Seam & Cotton Surface Precomputation
+  // =========================================================
+  const GW = 48;
+  const GH = 64;
+  const GN = GW * GH;
+  const CW = 192;
+  const CH = 256;
+  const CN = CW * CH;
+
+  const isLittleEndian = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+  function packRGBA(r, g, b, a) {
+    return isLittleEndian
+      ? ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
+      : ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
+  }
+
+  const QuiltTemplate = (() => {
+    const height = new Float32Array(GN);
+    const seam = new Float32Array(GN);
+    const weave = new Float32Array(GN);
+
+    // Pseudo-random deterministic noise for cotton fibers
+    function hash2(x, y) {
+      const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+      return n - Math.floor(n);
+    }
+
+    function seamDistAt(nx, ny) {
+      // nx in 0..1, ny in 0..1
+      // Vertical quilt seams (2 inner seams + soft border seams)
+      const waveX = Math.sin(ny * Math.PI * 4) * 0.008;
+      const dV1 = Math.abs(nx - (0.34 + waveX));
+      const dV2 = Math.abs(nx - (0.66 - waveX));
+      const dVB = Math.min(Math.abs(nx - 0.10), Math.abs(nx - 0.90));
+
+      // Horizontal quilt seams across mattress body
+      const waveY = Math.sin(nx * Math.PI * 3) * 0.008;
+      const dH1 = Math.abs(ny - (0.35 + waveY));
+      const dH2 = Math.abs(ny - (0.56 - waveY));
+      const dH3 = Math.abs(ny - (0.77 + waveY));
+      const dHB = Math.min(Math.abs(ny - 0.17), Math.abs(ny - 0.92));
+
+      let minInner = Math.min(dV1, dV2, dH1, dH2, dH3);
+      if (ny < 0.15 || ny > 0.94 || nx < 0.08 || nx > 0.92) {
+        minInner = 1;
+      }
+      let borderD = Math.min(
+        (ny >= 0.16 && ny <= 0.93) ? dVB : 1,
+        (nx >= 0.09 && nx <= 0.91) ? dHB : 1
+      );
+      return Math.min(minInner, borderD * 1.15);
+    }
+
+    for (let y = 0; y < GH; y++) {
+      for (let x = 0; x < GW; x++) {
+        const i = y * GW + x;
+        const nx = (x + 0.5) / GW;
+        const ny = (y + 0.5) / GH;
+        const sd = seamDistAt(nx, ny);
+        const sVal = Math.max(0, 1 - sd / 0.055);
+        seam[i] = sVal * sVal;
+        const puff = Math.min(1, sd / 0.13);
+        const w = 0.92 + hash2(x, y) * 0.16;
+        weave[i] = w;
+        height[i] = Math.sin(puff * Math.PI * 0.5) * 0.9 + (w - 0.92) * 0.15;
+      }
+    }
+
+    // High-res base white cotton pixels + rounded puffy contour mask
+    const baseR = new Uint8Array(CN);
+    const baseG = new Uint8Array(CN);
+    const baseB = new Uint8Array(CN);
+    const maskA = new Uint8Array(CN);
+    const base32 = new Uint32Array(CN);
+
+    for (let py = 0; py < CH; py++) {
+      const ny = (py + 0.5) / CH;
+      // Subtle quilted scallop bulge on sides
+      const scallop = Math.sin(ny * Math.PI * 5) * 0.012;
+      for (let px = 0; px < CW; px++) {
+        const idx = py * CW + px;
+        const nx = (px + 0.5) / CW;
+
+        // Rounded rectangle signed distance
+        const halfW = 0.465 + scallop;
+        const halfH = 0.475;
+        const rad = 0.085;
+        const dx = Math.max(0, Math.abs(nx - 0.5) - (halfW - rad));
+        const dy = Math.max(0, Math.abs(ny - 0.5) - (halfH - rad));
+        const dist = Math.hypot(dx, dy) - rad;
+        const alpha = Math.max(0, Math.min(1, (0.008 - dist) / 0.016));
+        const a8 = Math.round(alpha * 255);
+        maskA[idx] = a8;
+
+        if (a8 === 0) {
+          base32[idx] = 0;
+          continue;
+        }
+
+        const sd = seamDistAt(nx, ny);
+        const groove = Math.max(0, 1 - sd / 0.026);
+        const puffCrown = Math.min(1, sd / 0.12);
+
+        // Edge 3D cushion roll shading
+        const edgeRoll = Math.max(0, (dist + 0.055) / 0.055);
+        // Directional warm sunlight from top-left
+        const lightBias = (1 - nx) * 0.03 + (1 - ny) * 0.035;
+        const fiber = (hash2(px * 0.7, py * 0.7) - 0.5) * 4.5;
+
+        // Dashed stitch thread marks right inside the groove
+        let stitchShade = 0;
+        if (sd < 0.007) {
+          const along = Math.floor((px + py) / 4) % 2;
+          if (along === 0) stitchShade = 13;
+        }
+
+        let r = 250 + puffCrown * 4 + lightBias * 40 - groove * 21 - edgeRoll * 16 - stitchShade + fiber;
+        let g = 248 + puffCrown * 4 + lightBias * 35 - groove * 22 - edgeRoll * 17 - stitchShade + fiber;
+        let b = 243 + puffCrown * 4 + lightBias * 25 - groove * 23 - edgeRoll * 19 - stitchShade * 0.8 + fiber;
+
+        r = Math.max(205, Math.min(255, Math.round(r)));
+        g = Math.max(202, Math.min(255, Math.round(g)));
+        b = Math.max(196, Math.min(254, Math.round(b)));
+
+        baseR[idx] = r;
+        baseG[idx] = g;
+        baseB[idx] = b;
+        base32[idx] = packRGBA(r, g, b, a8);
+      }
+    }
+
+    return { height, seam, weave, baseR, baseG, baseB, maskA, base32 };
+  })();
+
+  // =========================================================
+  // Ambient & Celebration Particles
+  // =========================================================
+  const steamParticles = [];
+  const sparkles = [];
+  const sleepBubbles = [];
+  const matchArcs = [];
+  const potBubbles = [];
+
+  const dustMotes = Array.from({ length: 22 }, () => ({
+    x: 60 + Math.random() * 560,
+    y: 40 + Math.random() * 440,
+    r: 1.5 + Math.random() * 2.4,
+    phase: Math.random() * Math.PI * 2,
+    speed: 0.3 + Math.random() * 0.5
+  }));
+
+  function spawnSteam(x, y, warmTint = false, scale = 1) {
+    if (steamParticles.length > 90) return;
+    steamParticles.push({
+      x: x + (Math.random() - 0.5) * 18 * scale,
+      y,
+      vx: (Math.random() - 0.5) * 8,
+      vy: -(16 + Math.random() * 14) * scale,
+      r: (7 + Math.random() * 9) * scale,
+      life: 0,
+      maxLife: 1.8 + Math.random() * 1.1,
+      phase: Math.random() * Math.PI * 2,
+      warmTint
+    });
+  }
+
+  function spawnSleepBubble(x, y) {
+    if (sleepBubbles.length > 45) return;
+    sleepBubbles.push({
+      x: x + (Math.random() - 0.5) * 34,
+      y: y - 6,
+      vy: -(18 + Math.random() * 14),
+      r: 4 + Math.random() * 6.5,
+      life: 0,
+      maxLife: 1.7 + Math.random() * 0.8,
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+
+  function spawnSpecialSparklesBetween(fA, fB) {
+    Sound.sparkleMatch();
+    fA.isSpecialMatch = true;
+    fB.isSpecialMatch = true;
+    fA.matchGlow = 1.0;
+    fB.matchGlow = 1.0;
+
+    matchArcs.push({
+      x1: fA.x,
+      y1: fA.y - 20,
+      x2: fB.x,
+      y2: fB.y - 20,
+      life: 0,
+      maxLife: 2.2
+    });
+
+    const targets = [fA, fB];
+    const palette = ['#FFE97D', '#FFF8D6', '#FFB95C', '#FFD0E6', '#BCEFFF'];
+    targets.forEach(f => {
+      for (let i = 0; i < 26; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const dist = Math.random() * 105;
+        sparkles.push({
+          x: f.x + Math.cos(ang) * dist * 0.85,
+          y: f.y + Math.sin(ang) * dist * 1.15,
+          vx: Math.cos(ang) * (18 + Math.random() * 42),
+          vy: Math.sin(ang) * (18 + Math.random() * 42) - 18,
+          size: 6 + Math.random() * 10,
+          color: palette[i % palette.length],
+          life: 0,
+          maxLife: 1.2 + Math.random() * 1.0,
+          rot: Math.random() * Math.PI,
+          vRot: (Math.random() - 0.5) * 3
+        });
+      }
+    });
+
+    // Bridge stardust along the arch
+    for (let i = 0; i <= 18; i++) {
+      const t = i / 18;
+      const mx = fA.x + (fB.x - fA.x) * t;
+      const my = fA.y + (fB.y - fA.y) * t - Math.sin(t * Math.PI) * 95;
+      sparkles.push({
+        x: mx + (Math.random() - 0.5) * 16,
+        y: my + (Math.random() - 0.5) * 16,
+        vx: (Math.random() - 0.5) * 14,
+        vy: -10 - Math.random() * 18,
+        size: 7 + Math.random() * 8,
+        color: palette[i % palette.length],
+        life: -t * 0.35,
+        maxLife: 1.4,
+        rot: Math.random() * Math.PI,
+        vRot: (Math.random() - 0.5) * 2.5
+      });
+    }
+  }
+
+  // =========================================================
+  // Futon Class (Fluid Seam Curry + Stain + Sleep + Fold)
+  // =========================================================
+  let nextFutonId = 1;
+  const BASE_FUTON_W = 216;
+  const BASE_FUTON_H = 356;
+
+  class Futon {
+    constructor(x, y) {
+      this.id = nextFutonId++;
+      this.x = x;
+      this.y = y;
+      this.targetX = x;
+      this.targetY = y;
+      this.scale = 1;
+      this.targetScale = 1;
+      this.spawnAnim = 0;
+
+      this.state = 'OPEN'; // OPEN | COVERING | SLEEPING | RESTED | FOLDING
+      this.curry = new Float32Array(GN);
+      this.tmpCurry = new Float32Array(GN);
+      this.stain = new Float32Array(GN);
+      this.age = new Float32Array(GN);
+      this.chunks = [];
+      this.curryScore = 0;
+      this.activeSimTicks = 0;
+
+      this.coverAmount = 0;
+      this.coverTarget = 0;
+      this.draggingCover = false;
+
+      this.patCount = 0;
+      this.sleepProgress = 0;
+      this.sleepWaitTimer = 0;
+      this.restedTimer = 0;
+      this.patHands = [];
+
+      this.squish = 0;
+      this.squishVel = 0;
+      this.squishU = 0.5;
+      this.squishV = 0.5;
+
+      this.isSpecialMatch = false;
+      this.matchGlow = 0;
+      this.patternRev = 0;
+
+      this.foldProgress = 0;
+      this.foldStartX = x;
+      this.foldStartY = y;
+      this.foldTargetX = x;
+      this.foldTargetY = y;
+      this.foldedCanvas = null;
+
+      this.surfCanvas = document.createElement('canvas');
+      this.surfCanvas.width = CW;
+      this.surfCanvas.height = CH;
+      this.surfCtx = this.surfCanvas.getContext('2d');
+      this.imgData = this.surfCtx.createImageData(CW, CH);
+      this.out32 = new Uint32Array(this.imgData.data.buffer);
+      this.out32.set(QuiltTemplate.base32);
+      this.surfCtx.putImageData(this.imgData, 0, 0);
+      this.dirtySurface = false;
+    }
+
+    get width() {
+      return BASE_FUTON_W * this.scale;
+    }
+
+    get height() {
+      return BASE_FUTON_H * this.scale;
+    }
+
+    stageToLocal(sx, sy) {
+      const w = this.width;
+      const h = this.height;
+      return {
+        u: (sx - (this.x - w * 0.5)) / w,
+        v: (sy - (this.y - h * 0.5)) / h
+      };
+    }
+
+    contains(sx, sy, pad = 0) {
+      const w = this.width * 0.5 + pad;
+      const h = this.height * 0.5 + pad;
+      return Math.abs(sx - this.x) <= w && Math.abs(sy - this.y) <= h;
+    }
+
+    triggerSquish(u, v, impulse = 1) {
+      this.squishU = Math.max(0.1, Math.min(0.9, u));
+      this.squishV = Math.max(0.1, Math.min(0.9, v));
+      this.squishVel += impulse;
+    }
+
+    pourCurryAt(u, v, amount = 1.0) {
+      if (this.state !== 'OPEN') return false;
+      // Keep pouring within mattress bounds
+      if (u < 0.04 || u > 0.96 || v < 0.07 || v > 0.96) return false;
+
+      const gx = u * GW;
+      const gy = v * GH;
+      const radius = 3.2;
+      const r2 = radius * radius;
+      const x0 = Math.max(1, Math.floor(gx - radius - 1));
+      const x1 = Math.min(GW - 2, Math.ceil(gx + radius + 1));
+      const y0 = Math.max(2, Math.floor(gy - radius - 1));
+      const y1 = Math.min(GH - 2, Math.ceil(gy + radius + 1));
+
+      let added = false;
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const dx = x + 0.5 - gx;
+          const dy = y + 0.5 - gy;
+          const d2 = dx * dx + dy * dy;
+          if (d2 <= r2) {
+            const i = y * GW + x;
+            const falloff = (1 - d2 / r2);
+            const add = falloff * falloff * 0.34 * amount;
+            this.curry[i] = Math.min(1.55, this.curry[i] + add);
+            this.stain[i] = Math.min(1.0, Math.max(this.stain[i], this.curry[i] * 0.92));
+            added = true;
+          }
+        }
+      }
+
+      if (added) {
+        this.activeSimTicks = 220;
+        this.dirtySurface = true;
+        this.patternRev++;
+
+        // Occasionally drop tiny curry chunks (carrot, potato, beef)
+        if (this.chunks.length < 42 && Math.random() < 0.16 * amount) {
+          const r = Math.random();
+          const type = r < 0.38 ? 'carrot' : (r < 0.74 ? 'potato' : 'meat');
+          const cu = Math.max(0.12, Math.min(0.88, u + (Math.random() - 0.5) * 0.06));
+          const cv = Math.max(0.15, Math.min(0.88, v + (Math.random() - 0.5) * 0.06));
+          let tooClose = false;
+          for (let k = 0; k < this.chunks.length; k++) {
+            const c = this.chunks[k];
+            if (Math.hypot(c.u - cu, c.v - cv) < 0.055) {
+              tooClose = true;
+              break;
+            }
+          }
+          if (!tooClose) {
+            this.chunks.push({
+              u: cu,
+              v: cv,
+              type,
+              size: 4.2 + Math.random() * 2.8,
+              rot: Math.random() * Math.PI * 2
+            });
+          }
+        }
+      }
+      return added;
+    }
+
+    smearCurryAt(u, v, du, dv) {
+      if (this.state !== 'OPEN' || this.curryScore < 5) return false;
+      const gx = Math.floor(u * GW);
+      const gy = Math.floor(v * GH);
+      if (gx < 2 || gx >= GW - 2 || gy < 3 || gy >= GH - 2) return false;
+
+      let moved = false;
+      const rad = 3;
+      const shiftX = Math.round(Math.max(-1, Math.min(1, du * GW * 1.5)));
+      const shiftY = Math.round(Math.max(-1, Math.min(1, dv * GH * 1.5)));
+      if (shiftX === 0 && shiftY === 0) return false;
+
+      for (let y = gy - rad; y <= gy + rad; y++) {
+        for (let x = gx - rad; x <= gx + rad; x++) {
+          if (x < 2 || x >= GW - 2 || y < 3 || y >= GH - 2) continue;
+          const i = y * GW + x;
+          if (this.curry[i] > 0.06) {
+            const ni = (y + shiftY) * GW + (x + shiftX);
+            const give = this.curry[i] * 0.24;
+            this.curry[i] -= give * 0.6;
+            this.curry[ni] = Math.min(1.4, this.curry[ni] + give);
+            this.stain[ni] = Math.min(1.0, Math.max(this.stain[ni], give * 1.4));
+            moved = true;
+          }
+        }
+      }
+      if (moved) {
+        this.activeSimTicks = 180;
+        this.dirtySurface = true;
+        this.patternRev++;
+        Sound.smear();
+      }
+      return moved;
+    }
+
+    patSpreadAt(u, v) {
+      // Pressing the comforter gently spreads curry into seams underneath
+      const gx = u * GW;
+      const gy = v * GH;
+      const rad = 6.5;
+      const r2 = rad * rad;
+      for (let y = 2; y < GH - 2; y++) {
+        for (let x = 2; x < GW - 2; x++) {
+          const dx = x + 0.5 - gx;
+          const dy = y + 0.5 - gy;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < r2) {
+            const i = y * GW + x;
+            if (this.curry[i] > 0.05) {
+              const push = (1 - d2 / r2) * 0.08 * this.curry[i];
+              this.curry[i] -= push * 0.6;
+              this.curry[i - 1] += push * 0.18;
+              this.curry[i + 1] += push * 0.18;
+              this.curry[i - GW] += push * 0.18;
+              this.curry[i + GW] += push * 0.18;
+            }
+          }
+        }
+      }
+      this.activeSimTicks = Math.max(this.activeSimTicks, 90);
+      this.dirtySurface = true;
+    }
+
+    stepFluidSimulation() {
+      if (this.activeSimTicks <= 0) return;
+      this.activeSimTicks--;
+
+      const c = this.curry;
+      const next = this.tmpCurry;
+      const st = this.stain;
+      const hMap = QuiltTemplate.height;
+      const sMap = QuiltTemplate.seam;
+      const wMap = QuiltTemplate.weave;
+
+      next.set(c);
+      let score = 0;
+
+      for (let y = 2; y < GH - 2; y++) {
+        for (let x = 2; x < GW - 2; x++) {
+          const i = y * GW + x;
+          const cur = c[i];
+          const stVal = st[i];
+          if (cur > 0.02 || stVal > 0.05) score++;
+
+          if (cur > 0.004) {
+            // Absorb turmeric yellow stain into cotton fibers
+            const targetStain = Math.min(1.0, cur * 2.1 * wMap[i]);
+            if (targetStain > st[i]) {
+              st[i] += (targetStain - st[i]) * 0.18;
+            }
+          }
+
+          // Capillary stain halo bleeding slightly beyond thick roux
+          if (stVal > 0.12) {
+            const bleed = stVal * 0.022;
+            const nbs = [i - 1, i + 1, i - GW, i + GW];
+            for (let k = 0; k < 4; k++) {
+              const ni = nbs[k];
+              // Bleeds faster along stitched seam channels
+              const seamBoost = 1 + sMap[ni] * 2.4;
+              const cap = Math.min(0.86, stVal * (0.48 + sMap[ni] * 0.34) * wMap[ni]);
+              if (st[ni] < cap) {
+                st[ni] = Math.min(cap, st[ni] + bleed * seamBoost);
+              }
+            }
+          }
+
+          // Viscous curry flowing downhill & rapidly channeling along quilt seams
+          if (cur > 0.045) {
+            const surfI = hMap[i] * 0.52 + cur * 0.55;
+            const nbs = [i - 1, i + 1, i - GW, i + GW];
+            for (let k = 0; k < 4; k++) {
+              const ni = nbs[k];
+              // Slight downward gravity bias for vertical seam rivers
+              const grav = (k === 3) ? 0.022 : 0;
+              const surfN = hMap[ni] * 0.52 + c[ni] * 0.55 - grav;
+              const diff = surfI - surfN;
+              if (diff > 0.012) {
+                // Seam grooves act as yellow curry river channels!
+                const seamChannel = 1 + sMap[ni] * 3.1 + sMap[i] * 1.1;
+                const flow = Math.min(cur * 0.16, diff * 0.052 * seamChannel);
+                next[i] -= flow;
+                next[ni] += flow;
+              }
+            }
+          }
+        }
+      }
+
+      c.set(next);
+      this.curryScore = score;
+      this.dirtySurface = true;
+    }
+
+    renderSurface(time) {
+      if (this.curryScore === 0 && !this.dirtySurface) return;
+      this.dirtySurface = false;
+
+      const out = this.out32;
+      const base32 = QuiltTemplate.base32;
+      const bR = QuiltTemplate.baseR;
+      const bG = QuiltTemplate.baseG;
+      const bB = QuiltTemplate.baseB;
+      const mA = QuiltTemplate.maskA;
+      const cArr = this.curry;
+      const sArr = this.stain;
+      const maturity = this.sleepProgress;
+
+      // Continuous slow shimmer phase even with zero input
+      const t1 = time * 1.55;
+      const t2 = time * 1.15;
+
+      for (let py = 0; py < CH; py++) {
+        const gy = (py + 0.5) * (GH / CH) - 0.5;
+        const y0 = Math.max(0, Math.min(GH - 1, gy | 0));
+        const y1 = Math.min(GH - 1, y0 + 1);
+        const fy = Math.max(0, gy - y0);
+        const row0 = y0 * GW;
+        const row1 = y1 * GW;
+
+        const waveY = Math.cos(py * 0.085 - t2);
+
+        for (let px = 0; px < CW; px++) {
+          const idx = py * CW + px;
+          const a8 = mA[idx];
+          if (a8 === 0) continue;
+
+          const gx = (px + 0.5) * (GW / CW) - 0.5;
+          const x0 = Math.max(0, Math.min(GW - 1, gx | 0));
+          const x1 = Math.min(GW - 1, x0 + 1);
+          const fx = Math.max(0, gx - x0);
+
+          const i00 = row0 + x0;
+          const i10 = row0 + x1;
+          const i01 = row1 + x0;
+          const i11 = row1 + x1;
+
+          // Quick early exit if completely snow-white cotton
+          const sSum = sArr[i00] + sArr[i10] + sArr[i01] + sArr[i11];
+          const cSum = cArr[i00] + cArr[i10] + cArr[i01] + cArr[i11];
+          if (sSum < 0.004 && cSum < 0.004) {
+            out[idx] = base32[idx];
+            continue;
+          }
+
+          const w00 = (1 - fx) * (1 - fy);
+          const w10 = fx * (1 - fy);
+          const w01 = (1 - fx) * fy;
+          const w11 = fx * fy;
+
+          const st = sArr[i00] * w00 + sArr[i10] * w10 + sArr[i01] * w01 + sArr[i11] * w11;
+          const cu = cArr[i00] * w00 + cArr[i10] * w10 + cArr[i01] * w01 + cArr[i11] * w11;
+
+          let r = bR[idx];
+          let g = bG[idx];
+          let b = bB[idx];
+
+          // 1. Yellow turmeric fabric stain soaked into white cotton
+          if (st > 0.003) {
+            const sAmt = Math.min(1, st * 1.15);
+            // Multiply-tint white fabric so quilt seams & stitches stay visible
+            const shade = r / 252;
+            const sr = (247 - maturity * 14) * shade;
+            const sg = (206 - sAmt * 22 - maturity * 22) * shade;
+            const sb = (64 - sAmt * 26 - maturity * 14) * shade;
+            r = r + (sr - r) * sAmt * 0.92;
+            g = g + (sg - g) * sAmt * 0.92;
+            b = b + (sb - b) * sAmt * 0.92;
+          }
+
+          // 2. Thick glossy curry roux river & puddles
+          if (cu > 0.022) {
+            const rouxAlpha = Math.min(1, (cu - 0.022) / 0.14);
+            const depth = Math.min(1, cu * 0.85);
+
+            // Fresh curry: golden-amber (208, 134, 24) -> (174, 98, 16)
+            // Rested curry: deep savory matured brown-amber (146, 76, 15) -> (108, 50, 11)
+            const freshR = 212 - depth * 38;
+            const freshG = 138 - depth * 40;
+            const freshB = 26 - depth * 11;
+
+            const restR = 148 - depth * 40;
+            const restG = 78 - depth * 30;
+            const restB = 16 - depth * 6;
+
+            let cr = freshR + (restR - freshR) * maturity;
+            let cg = freshG + (restG - freshG) * maturity;
+            let cb = freshB + (restB - freshB) * maturity;
+
+            // Surface slope + continuous gentle glossy shimmer
+            const dcx = (cArr[i10] - cArr[i00]) * (1 - fy) + (cArr[i11] - cArr[i01]) * fy;
+            const dcy = (cArr[i01] - cArr[i00]) * (1 - fx) + (cArr[i11] - cArr[i10]) * fx;
+            const slopeLight = (-dcx * 1.8 - dcy * 1.8);
+            const shimmer = Math.sin(px * 0.095 + t1 + dcx * 9) * waveY;
+            const spec = Math.max(0, slopeLight * 0.65 + shimmer * 0.36 - 0.12);
+            const gloss = spec * spec * (52 + (1 - maturity) * 16);
+
+            cr = Math.min(255, cr + gloss + slopeLight * 18);
+            cg = Math.min(245, cg + gloss * 0.86 + slopeLight * 13);
+            cb = Math.min(210, cb + gloss * 0.52 + slopeLight * 5);
+
+            r = r + (cr - r) * rouxAlpha;
+            g = g + (cg - g) * rouxAlpha;
+            b = b + (cb - b) * rouxAlpha;
+          }
+
+          out[idx] = packRGBA(
+            Math.max(0, Math.min(255, r | 0)),
+            Math.max(0, Math.min(255, g | 0)),
+            Math.max(0, Math.min(255, b | 0)),
+            a8
+          );
+        }
+      }
+
+      this.surfCtx.putImageData(this.imgData, 0, 0);
+    }
+
+    computePatternVector() {
+      // 6x8 smoothed spatial pattern vector for matching across futons
+      const BW = 6;
+      const BH = 8;
+      const raw = new Float32Array(BW * BH);
+      let total = 0;
+
+      for (let y = 10; y < 60; y++) {
+        const by = Math.min(BH - 1, Math.floor(((y - 10) / 50) * BH));
+        for (let x = 4; x < 44; x++) {
+          const bx = Math.min(BW - 1, Math.floor(((x - 4) / 40) * BW));
+          const i = y * GW + x;
+          const v = Math.min(1, this.stain[i] * 0.65 + this.curry[i] * 1.35);
+          raw[by * BW + bx] += v;
+          total += v;
+        }
+      }
+
+      // Soft 3x3 blur so slight hand offsets still match cleanly
+      const blurred = new Float32Array(BW * BH);
+      for (let by = 0; by < BH; by++) {
+        for (let bx = 0; bx < BW; bx++) {
+          let sum = 0;
+          let wsum = 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = by + dy;
+            if (ny < 0 || ny >= BH) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = bx + dx;
+              if (nx < 0 || nx >= BW) continue;
+              const w = (dx === 0 && dy === 0) ? 4 : (dx === 0 || dy === 0 ? 2 : 1);
+              sum += raw[ny * BW + nx] * w;
+              wsum += w;
+            }
+          }
+          blurred[by * BW + bx] = sum / wsum;
+        }
+      }
+
+      return { vec: blurred, total, BW, BH };
+    }
+
+    bakeFoldedSnapshot() {
+      const fw = 166;
+      const fh = 96;
+      const fc = document.createElement('canvas');
+      fc.width = fw;
+      fc.height = fh;
+      const fctx = fc.getContext('2d');
+
+      // Sample helper from this futon's actual stain & rested curry arrays
+      const sampleAt = (u, v) => {
+        const gx = Math.max(0, Math.min(GW - 1, Math.floor(u * GW)));
+        const gy = Math.max(0, Math.min(GH - 1, Math.floor(v * GH)));
+        const i = gy * GW + gx;
+        return {
+          st: this.stain[i],
+          cu: this.curry[i],
+          sm: QuiltTemplate.seam[i]
+        };
+      };
+
+      // Soft shadow under the folded bundle
+      fctx.fillStyle = 'rgba(70, 45, 22, 0.16)';
+      fctx.beginPath();
+      fctx.ellipse(fw * 0.5, fh - 11, 70, 11, 0, 0, Math.PI * 2);
+      fctx.fill();
+
+      // 1. Top angled surface of the 3-folded futon (trapezoid with puffy edges)
+      fctx.save();
+      fctx.beginPath();
+      fctx.moveTo(26, 16);
+      fctx.quadraticCurveTo(fw * 0.5, 11, fw - 26, 16);
+      fctx.quadraticCurveTo(fw - 13, 27, fw - 16, 42);
+      fctx.quadraticCurveTo(fw * 0.5, 47, 16, 42);
+      fctx.quadraticCurveTo(13, 27, 26, 16);
+      fctx.closePath();
+      fctx.fillStyle = '#FAF7F0';
+      fctx.fill();
+      fctx.clip();
+
+      // Paint actual curry & turmeric stain pattern onto top surface!
+      const cols = 38;
+      const rows = 14;
+      for (let r = 0; r < rows; r++) {
+        const vr = r / rows;
+        const py = 13 + vr * 33;
+        for (let c = 0; c < cols; c++) {
+          const uc = c / cols;
+          const px = 14 + uc * (fw - 28);
+          // Map top surface to middle section of the futon where most curry sits
+          const s = sampleAt(0.08 + uc * 0.84, 0.24 + vr * 0.48);
+          if (s.sm > 0.35) {
+            fctx.fillStyle = 'rgba(205, 198, 188, 0.45)';
+            fctx.fillRect(px, py, 4.5, 3);
+          }
+          if (s.st > 0.05) {
+            const a = Math.min(0.88, s.st * 0.92);
+            fctx.fillStyle = `rgba(236, 186, 48, ${a.toFixed(2)})`;
+            fctx.beginPath();
+            fctx.arc(px + 2, py + 1.5, 3.8, 0, Math.PI * 2);
+            fctx.fill();
+          }
+          if (s.cu > 0.06) {
+            const a = Math.min(0.94, s.cu * 1.1);
+            fctx.fillStyle = `rgba(134, 68, 16, ${a.toFixed(2)})`;
+            fctx.beginPath();
+            fctx.arc(px + 2, py + 1.5, 3.1, 0, Math.PI * 2);
+            fctx.fill();
+          }
+        }
+      }
+      fctx.restore();
+
+      // Top outline
+      fctx.strokeStyle = '#DFD8CC';
+      fctx.lineWidth = 1.4;
+      fctx.beginPath();
+      fctx.moveTo(26, 16);
+      fctx.quadraticCurveTo(fw * 0.5, 11, fw - 26, 16);
+      fctx.stroke();
+
+      // 2. Front 3 puffy folded layers (三つ折り side profile) with soaked-through curry stains!
+      const layers = [
+        { y: 39, h: 15, sampleV: 0.30, bg: '#F7F3EB' },
+        { y: 53, h: 15, sampleV: 0.54, bg: '#EFE9DE' },
+        { y: 67, h: 16, sampleV: 0.78, bg: '#F5F0E6' }
+      ];
+
+      layers.forEach((ly, li) => {
+        fctx.save();
+        fctx.beginPath();
+        fctx.roundRect(14 + (li === 1 ? 2 : 0), ly.y, fw - 28 - (li === 1 ? 4 : 0), ly.h, 8);
+        fctx.fillStyle = ly.bg;
+        fctx.fill();
+        fctx.clip();
+
+        // Stain bleeding onto folded front cotton edge
+        for (let c = 0; c < 34; c++) {
+          const uc = c / 34;
+          const px = 16 + uc * (fw - 32);
+          const s1 = sampleAt(0.08 + uc * 0.84, ly.sampleV);
+          const s2 = sampleAt(0.08 + uc * 0.84, ly.sampleV + 0.07);
+          const st = Math.max(s1.st, s2.st);
+          const cu = Math.max(s1.cu, s2.cu);
+          if (st > 0.08) {
+            fctx.fillStyle = `rgba(235, 184, 46, ${Math.min(0.82, st * 0.8).toFixed(2)})`;
+            fctx.beginPath();
+            fctx.arc(px + 2, ly.y + ly.h * 0.45, 5.2, 0, Math.PI * 2);
+            fctx.fill();
+          }
+          if (cu > 0.1) {
+            fctx.fillStyle = `rgba(140, 72, 17, ${Math.min(0.75, cu * 0.75).toFixed(2)})`;
+            fctx.beginPath();
+            fctx.arc(px + 2, ly.y + ly.h * 0.42, 3.6, 0, Math.PI * 2);
+            fctx.fill();
+          }
+        }
+        fctx.restore();
+
+        fctx.strokeStyle = 'rgba(188, 177, 162, 0.75)';
+        fctx.lineWidth = 1.3;
+        fctx.beginPath();
+        fctx.roundRect(14 + (li === 1 ? 2 : 0), ly.y, fw - 28 - (li === 1 ? 4 : 0), ly.h, 8);
+        fctx.stroke();
+      });
+
+      // Special match golden flecks baked in
+      if (this.isSpecialMatch) {
+        fctx.fillStyle = '#FFE875';
+        for (let k = 0; k < 7; k++) {
+          const sx = 32 + k * 17;
+          const sy = 25 + (k % 3) * 14;
+          fctx.beginPath();
+          fctx.arc(sx, sy, 2.1, 0, Math.PI * 2);
+          fctx.fill();
+        }
+      }
+
+      this.foldedCanvas = fc;
+    }
+  }
+
+  // =========================================================
+  // Game State: Futons on Floor, Closet, Ladle, & Stacked Pile
+  // =========================================================
+  const futons = [];
+  const stackedFutons = [];
+  let stackBounce = 0;
+  let stackBounceVel = 0;
+  const triggeredMatchKeys = new Set();
+
+  // Simmering Curry Pot & Ladle coordinates
+  const POT = { x: 142, y: 605, rx: 92, ry: 58 };
+  const CLOSET = { x: 455, y: 26, w: 280, h: 184 };
+
+  const ladle = {
+    x: POT.x + 12,
+    y: POT.y - 34,
+    homeX: POT.x + 12,
+    homeY: POT.y - 34,
+    vx: 0,
+    vy: 0,
+    fill: 1.0, // 0..1 curry inside ladle bowl
+    dragging: false,
+    pointerId: null,
+    tilt: 0,
+    pouring: false,
+    lastPourX: 0,
+    lastPourY: 0
+  };
+
+  function computeFloorSlots(count) {
+    const centerX = 592;
+    const centerY = 520;
+    if (count <= 1) {
+      return [{ x: centerX, y: centerY, scale: 1.0 }];
+    }
+    if (count === 2) {
+      return [
+        { x: centerX - 134, y: centerY, scale: 0.98 },
+        { x: centerX + 134, y: centerY, scale: 0.98 }
+      ];
+    }
+    return [
+      { x: centerX - 208, y: centerY + 4, scale: 0.89 },
+      { x: centerX, y: centerY + 4, scale: 0.89 },
+      { x: centerX + 208, y: centerY + 4, scale: 0.89 }
+    ];
+  }
+
+  function relayoutFutons() {
+    const active = futons.filter(f => f.state !== 'FOLDING');
+    const slots = computeFloorSlots(active.length);
+    active.forEach((f, idx) => {
+      const s = slots[idx];
+      f.targetX = s.x;
+      f.targetY = s.y;
+      f.targetScale = s.scale;
+    });
+  }
+
+  function addNewFuton(playSound = true) {
+    const activeCount = futons.filter(f => f.state !== 'FOLDING').length;
+    if (activeCount >= 3) return null;
+    const slots = computeFloorSlots(activeCount + 1);
+    const slot = slots[slots.length - 1];
+    const f = new Futon(CLOSET.x + CLOSET.w * 0.5, CLOSET.y + 130);
+    f.scale = 0.35;
+    f.targetX = slot.x;
+    f.targetY = slot.y;
+    f.targetScale = slot.scale;
+    futons.push(f);
+    relayoutFutons();
+    if (playSound) Sound.spawnFuton();
+    return f;
+  }
+
+  // Start with 1 snow-white fluffy futon laid out on the bedroom rug
+  const firstFuton = new Futon(592, 520);
+  firstFuton.spawnAnim = 1;
+  futons.push(firstFuton);
+
+  function getStackItemCoords(index, total) {
+    // Support unlimited stacked futons clearly in 1 or 2 cozy mountains on the right
+    const twoCols = total > 11;
+    const col = twoCols ? (index % 2) : 0;
+    const row = twoCols ? Math.floor(index / 2) : index;
+    const maxRows = twoCols ? Math.ceil(total / 2) : total;
+    const stepY = maxRows > 12 ? Math.max(18, 420 / maxRows) : 34;
+
+    const baseX = twoCols ? (col === 0 ? 1008 : 1118) : 1062;
+    const baseY = 716;
+    const scale = twoCols ? 0.78 : 0.94;
+    return {
+      x: baseX,
+      y: baseY - row * stepY,
+      scale
+    };
+  }
+
+  function startFoldingFuton(f) {
+    if (f.state !== 'RESTED') return;
+    f.bakeFoldedSnapshot();
+    f.state = 'FOLDING';
+    f.foldProgress = 0;
+    f.foldStartX = f.x;
+    f.foldStartY = f.y;
+    const dest = getStackItemCoords(stackedFutons.length, stackedFutons.length + 1);
+    f.foldTargetX = dest.x;
+    f.foldTargetY = dest.y;
+    Sound.fold();
+    relayoutFutons();
+  }
+
+  // =========================================================
+  // Pattern Similarity Detection (2+ Matching Futons -> Special Kirakira)
+  // =========================================================
+  let matchCheckTimer = 0;
+
+  function checkPatternMatches() {
+    if (ladle.dragging) return;
+    const candidates = futons.filter(
+      f => (f.state === 'OPEN' || f.state === 'RESTED') && f.curryScore >= 135
+    );
+    if (candidates.length < 2) return;
+
+    const sigs = candidates.map(f => ({
+      futon: f,
+      sig: f.computePatternVector()
+    }));
+
+    for (let i = 0; i < sigs.length; i++) {
+      for (let j = i + 1; j < sigs.length; j++) {
+        const A = sigs[i];
+        const B = sigs[j];
+        if (A.sig.total < 6 || B.sig.total < 6) continue;
+
+        const ratio = Math.min(A.sig.total, B.sig.total) / Math.max(A.sig.total, B.sig.total);
+        if (ratio < 0.50) continue;
+
+        const BW = A.sig.BW;
+        const BH = A.sig.BH;
+        let bestCos = 0;
+
+        // Check slight translation tolerance (-1..+1 cell) so natural child drawings align
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            let dot = 0;
+            let nA = 0;
+            let nB = 0;
+            for (let y = 0; y < BH; y++) {
+              const by = y + dy;
+              for (let x = 0; x < BW; x++) {
+                const bx = x + dx;
+                const va = A.sig.vec[y * BW + x];
+                const vb = (bx >= 0 && bx < BW && by >= 0 && by < BH)
+                  ? B.sig.vec[by * BW + bx]
+                  : 0;
+                dot += va * vb;
+                nA += va * va;
+                nB += vb * vb;
+              }
+            }
+            if (nA > 0.001 && nB > 0.001) {
+              const cos = dot / Math.sqrt(nA * nB);
+              if (cos > bestCos) bestCos = cos;
+            }
+          }
+        }
+
+        if (bestCos >= 0.83) {
+          const id1 = Math.min(A.futon.id, B.futon.id);
+          const id2 = Math.max(A.futon.id, B.futon.id);
+          const bothRested = (A.futon.state === 'RESTED' && B.futon.state === 'RESTED') ? 'R' : 'O';
+          const bucket = Math.round((A.futon.curryScore + B.futon.curryScore) / 380);
+          const key = `${id1}_${id2}_${bothRested}_${bucket}`;
+          if (!triggeredMatchKeys.has(key)) {
+            triggeredMatchKeys.add(key);
+            spawnSpecialSparklesBetween(A.futon, B.futon);
+          }
+        }
+      }
+    }
+  }
+
+  // =========================================================
+  // Touch & Drag Input Handling (Multi-touch Safe PointerEvents)
+  // =========================================================
+  const activePointers = new Map();
+
+  function onPointerDown(e) {
+    e.preventDefault();
+    Sound.unlock();
+    if (canvas.setPointerCapture) {
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    }
+
+    const pt = screenToStage(e.clientX, e.clientY);
+
+    // 1. Grab Ladle or scoop from Curry Pot
+    const distPot = Math.hypot((pt.x - POT.x) / 1.1, (pt.y - POT.y) / 1.0);
+    const distLadle = Math.hypot(pt.x - ladle.x, pt.y - ladle.y);
+    const distHandle = Math.hypot(pt.x - (ladle.x - 42), pt.y - (ladle.y - 58));
+
+    if (!ladle.dragging && (distPot < 118 || distLadle < 82 || distHandle < 72)) {
+      ladle.dragging = true;
+      ladle.pointerId = e.pointerId;
+      ladle.fill = 1.0;
+      ladle.x = pt.x - 10;
+      ladle.y = pt.y - 46;
+      ladle.lastPourX = pt.x;
+      ladle.lastPourY = pt.y - 16;
+      Sound.scoop();
+      activePointers.set(e.pointerId, { mode: 'LADLE', startX: pt.x, startY: pt.y, lastX: pt.x, lastY: pt.y });
+      return;
+    }
+
+    // 2. Tap or drag a fresh white futon from the Oshiire Closet
+    const activeFutonCount = futons.filter(f => f.state !== 'FOLDING').length;
+    if (
+      activeFutonCount < 3 &&
+      pt.x >= CLOSET.x - 15 && pt.x <= CLOSET.x + CLOSET.w + 15 &&
+      pt.y >= CLOSET.y - 10 && pt.y <= CLOSET.y + CLOSET.h + 18
+    ) {
+      addNewFuton(true);
+      activePointers.set(e.pointerId, { mode: 'NONE' });
+      return;
+    }
+
+    // 3. Interact with Floor Futons (topmost first)
+    for (let i = futons.length - 1; i >= 0; i--) {
+      const f = futons[i];
+      if (f.state === 'FOLDING') continue;
+      if (!f.contains(pt.x, pt.y, 14)) continue;
+
+      const loc = f.stageToLocal(pt.x, pt.y);
+
+      if (f.state === 'OPEN') {
+        // Rolled top comforter waiting at the bottom foot of the futon
+        if (loc.v >= 0.73) {
+          if (f.curryScore >= 16) {
+            f.draggingCover = true;
+            Sound.cover();
+            activePointers.set(e.pointerId, {
+              mode: 'COMFORTER',
+              futon: f,
+              startX: pt.x,
+              startY: pt.y,
+              moved: false
+            });
+          } else {
+            // Cute soft pillow bounce if no curry has been poured yet
+            f.triggerSquish(loc.u, loc.v, 0.7);
+            Sound.pat();
+          }
+          return;
+        }
+
+        // Touching the open mattress body directly (smear curry or squish fluffy cotton)
+        f.triggerSquish(loc.u, loc.v, 0.45);
+        activePointers.set(e.pointerId, {
+          mode: 'SMEAR',
+          futon: f,
+          lastU: loc.u,
+          lastV: loc.v
+        });
+        return;
+      }
+
+      if (f.state === 'COVERING' || f.state === 'SLEEPING') {
+        // Patting the covered futon with hand ("Pon-Pon!")
+        f.state = 'SLEEPING';
+        f.coverTarget = 1;
+        f.patCount++;
+        f.sleepWaitTimer = 0;
+        if (f.sleepProgress < 0.46) {
+          f.sleepProgress = Math.min(0.46, f.sleepProgress + 0.10);
+        }
+        const hu = Math.max(0.22, Math.min(0.78, loc.u));
+        const hv = Math.max(0.28, Math.min(0.84, loc.v));
+        f.patHands.push({
+          u: hu,
+          v: hv,
+          life: 0,
+          rot: (Math.random() - 0.5) * 0.35
+        });
+        f.triggerSquish(hu, hv, 1.05);
+        f.patSpreadAt(hu, hv);
+        Sound.pat();
+        spawnSleepBubble(pt.x, pt.y - 18);
+        activePointers.set(e.pointerId, { mode: 'PAT', futon: f });
+        return;
+      }
+
+      if (f.state === 'RESTED') {
+        // Brief grace period right when waking up so child sees the rich deepened curry
+        if (f.restedTimer < 0.85) {
+          f.triggerSquish(loc.u, loc.v, 0.5);
+          Sound.pat();
+          return;
+        }
+        startFoldingFuton(f);
+        activePointers.set(e.pointerId, { mode: 'NONE' });
+        return;
+      }
+    }
+
+    // 4. Tapping the stacked curry-futon mountain on the right gives a squishy bounce!
+    if (stackedFutons.length > 0 && pt.x >= 935 && pt.x <= 1190 && pt.y >= 120 && pt.y <= 770) {
+      stackBounceVel = 0.9;
+      Sound.stackLand();
+      const topItem = getStackItemCoords(stackedFutons.length - 1, stackedFutons.length);
+      spawnSteam(topItem.x, topItem.y - 24, true, 0.9);
+      activePointers.set(e.pointerId, { mode: 'NONE' });
+    }
+  }
+
+  function onPointerMove(e) {
+    e.preventDefault();
+    const info = activePointers.get(e.pointerId);
+    if (!info) return;
+    const pt = screenToStage(e.clientX, e.clientY);
+
+    if (info.mode === 'LADLE' && ladle.pointerId === e.pointerId) {
+      const targetX = pt.x - 10;
+      const targetY = pt.y - 46;
+      ladle.vx = targetX - ladle.x;
+      ladle.vy = targetY - ladle.y;
+      ladle.x = targetX;
+      ladle.y = targetY;
+
+      // Dipping over the curry pot refills the ladle smoothly!
+      if (Math.hypot(pt.x - POT.x, pt.y - POT.y) < 92) {
+        if (ladle.fill < 0.7) Sound.scoop();
+        ladle.fill = 1.0;
+      }
+
+      // Pour point lands slightly above fingertip so child sees the curry river clearly
+      const pourX = pt.x;
+      const pourY = pt.y - 16;
+      const dist = Math.hypot(pourX - ladle.lastPourX, pourY - ladle.lastPourY);
+      const steps = Math.min(10, Math.max(1, Math.ceil(dist / 8)));
+
+      let pouredAny = false;
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        const sx = ladle.lastPourX + (pourX - ladle.lastPourX) * t;
+        const sy = ladle.lastPourY + (pourY - ladle.lastPourY) * t;
+
+        for (let i = 0; i < futons.length; i++) {
+          const f = futons[i];
+          if (f.state !== 'OPEN') continue;
+          if (!f.contains(sx, sy, 4)) continue;
+          const loc = f.stageToLocal(sx, sy);
+          const strength = Math.max(0.22, ladle.fill);
+          if (f.pourCurryAt(loc.u, loc.v, (0.95 / steps) * strength * 1.6)) {
+            pouredAny = true;
+            ladle.fill = Math.max(0.18, ladle.fill - 0.0042);
+          }
+        }
+      }
+
+      ladle.pouring = pouredAny;
+      if (pouredAny) Sound.drip();
+      ladle.lastPourX = pourX;
+      ladle.lastPourY = pourY;
+      return;
+    }
+
+    if (info.mode === 'COMFORTER') {
+      const f = info.futon;
+      if (Math.hypot(pt.x - info.startX, pt.y - info.startY) > 12) {
+        info.moved = true;
+      }
+      const loc = f.stageToLocal(pt.x, pt.y);
+      // Dragging upward from v=0.86 to v=0.22 pulls comforter from 0..1
+      const cAmt = Math.max(0.05, Math.min(1, (0.88 - loc.v) / 0.64));
+      f.coverAmount = cAmt;
+      f.coverTarget = cAmt;
+      return;
+    }
+
+    if (info.mode === 'SMEAR') {
+      const f = info.futon;
+      if (f.state !== 'OPEN') return;
+      const loc = f.stageToLocal(pt.x, pt.y);
+      const du = loc.u - info.lastU;
+      const dv = loc.v - info.lastV;
+      if (Math.hypot(du, dv) > 0.015) {
+        f.smearCurryAt(loc.u, loc.v, du, dv);
+        info.lastU = loc.u;
+        info.lastV = loc.v;
+      }
+    }
+  }
+
+  function onPointerUp(e) {
+    e.preventDefault();
+    const info = activePointers.get(e.pointerId);
+    activePointers.delete(e.pointerId);
+
+    if (ladle.dragging && ladle.pointerId === e.pointerId) {
+      ladle.dragging = false;
+      ladle.pointerId = null;
+      ladle.pouring = false;
+      matchCheckTimer = 0.35; // Check for matching patterns right after pouring settles
+    }
+
+    if (info && info.mode === 'COMFORTER') {
+      const f = info.futon;
+      f.draggingCover = false;
+      // Either tapping the rolled comforter OR dragging it past 30% covers the futon smoothly
+      if (!info.moved || f.coverAmount >= 0.28) {
+        f.state = 'SLEEPING';
+        f.coverTarget = 1.0;
+        f.sleepWaitTimer = 0;
+      } else {
+        f.state = 'OPEN';
+        f.coverTarget = 0.0;
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+  canvas.addEventListener('pointermove', onPointerMove, { passive: false });
+  canvas.addEventListener('pointerup', onPointerUp, { passive: false });
+  canvas.addEventListener('pointercancel', onPointerUp, { passive: false });
+
+  // Prevent iOS Safari bounce / gesture zoom
+  document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+  document.addEventListener('gesturestart', e => e.preventDefault(), { passive: false });
+
+  // =========================================================
+  // Update Loop
+  // =========================================================
+  let lastTime = performance.now();
+  let elapsed = 0;
+
+  function update(dt) {
+    elapsed += dt;
+
+    // 1. Ladle continuous stationary pouring when held over an open futon + spring return
+    if (ladle.dragging) {
+      const targetTilt = Math.max(-0.35, Math.min(0.48, 0.22 + ladle.vx * 0.012));
+      ladle.tilt += (targetTilt - ladle.tilt) * Math.min(1, dt * 12);
+
+      const pourX = ladle.x + 10;
+      const pourY = ladle.y + 30;
+      let holdingOverOpen = false;
+      for (let i = 0; i < futons.length; i++) {
+        const f = futons[i];
+        if (f.state === 'OPEN' && f.contains(pourX, pourY, 2)) {
+          const loc = f.stageToLocal(pourX, pourY);
+          const strength = Math.max(0.2, ladle.fill);
+          if (f.pourCurryAt(loc.u, loc.v, dt * 2.4 * strength)) {
+            holdingOverOpen = true;
+            ladle.fill = Math.max(0.18, ladle.fill - dt * 0.16);
+          }
+        }
+      }
+      ladle.pouring = holdingOverOpen;
+      if (holdingOverOpen) Sound.drip();
+    } else {
+      const bobX = ladle.homeX + Math.sin(elapsed * 1.4) * 2.5;
+      const bobY = ladle.homeY + Math.cos(elapsed * 1.9) * 3.0;
+      ladle.x += (bobX - ladle.x) * Math.min(1, dt * 8.5);
+      ladle.y += (bobY - ladle.y) * Math.min(1, dt * 8.5);
+      ladle.tilt += (-0.08 - ladle.tilt) * Math.min(1, dt * 8);
+      if (Math.hypot(ladle.x - ladle.homeX, ladle.y - ladle.homeY) < 26) {
+        ladle.fill = Math.min(1, ladle.fill + dt * 2.5);
+      }
+    }
+
+    // 2. Ambient Curry Pot bubbling & continuous steam
+    if (Math.random() < dt * 3.2) {
+      spawnSteam(POT.x + (Math.random() - 0.5) * 70, POT.y - 12, false, 1.05);
+    }
+    if (potBubbles.length < 7 && Math.random() < dt * 2.4) {
+      const ang = Math.random() * Math.PI * 2;
+      const rr = Math.random() * 0.68;
+      potBubbles.push({
+        x: POT.x + Math.cos(ang) * POT.rx * 0.78 * rr,
+        y: POT.y + Math.sin(ang) * POT.ry * 0.68 * rr,
+        maxR: 4 + Math.random() * 5.5,
+        life: 0,
+        maxLife: 0.9 + Math.random() * 0.6
+      });
+    }
+    for (let i = potBubbles.length - 1; i >= 0; i--) {
+      potBubbles[i].life += dt;
+      if (potBubbles[i].life >= potBubbles[i].maxLife) {
+        potBubbles.splice(i, 1);
+      }
+    }
+
+    // 3. Update every futon
+    for (let i = futons.length - 1; i >= 0; i--) {
+      const f = futons[i];
+
+      if (f.spawnAnim < 1) {
+        f.spawnAnim = Math.min(1, f.spawnAnim + dt * 2.8);
+      }
+
+      if (f.state !== 'FOLDING') {
+        f.x += (f.targetX - f.x) * Math.min(1, dt * 8.5);
+        f.y += (f.targetY - f.y) * Math.min(1, dt * 8.5);
+        f.scale += (f.targetScale - f.scale) * Math.min(1, dt * 8.5);
+      }
+
+      // Spring squish physics
+      f.squishVel += -f.squish * 110 * dt;
+      f.squishVel *= Math.pow(0.04, dt);
+      f.squish += f.squishVel * dt;
+
+      if (f.matchGlow > 0) {
+        f.matchGlow = Math.max(0, f.matchGlow - dt * 0.45);
+      }
+
+      // Step 2D seam curry fluid & stain capillary simulation
+      f.stepFluidSimulation();
+
+      // Smooth top comforter glide
+      if (!f.draggingCover) {
+        f.coverAmount += (f.coverTarget - f.coverAmount) * Math.min(1, dt * 7.5);
+      }
+
+      // Continuous rising steam from curry on open or rested futons
+      if ((f.state === 'OPEN' || f.state === 'RESTED') && f.curryScore > 28) {
+        if (Math.random() < dt * (f.state === 'RESTED' ? 2.6 : 1.7)) {
+          const sx = f.x + (Math.random() - 0.5) * f.width * 0.56;
+          const sy = f.y + (Math.random() - 0.35) * f.height * 0.52;
+          spawnSteam(sx, sy, f.state === 'RESTED', 0.85);
+        }
+      }
+
+      // Update hand-pat impressions
+      for (let h = f.patHands.length - 1; h >= 0; h--) {
+        f.patHands[h].life += dt;
+        if (f.patHands[h].life > 0.65) {
+          f.patHands.splice(h, 1);
+        }
+      }
+
+      // Sleeping state: pat with hand -> wait peacefully -> curry color deepens!
+      if (f.state === 'SLEEPING') {
+        f.sleepWaitTimer += dt;
+        if (f.patCount >= 1 && f.coverAmount > 0.82) {
+          const prev = f.sleepProgress;
+          f.sleepProgress = Math.min(1, f.sleepProgress + dt * 0.175);
+          if (Math.floor(f.sleepProgress * 25) !== Math.floor(prev * 25)) {
+            f.dirtySurface = true;
+          }
+          if (Math.random() < dt * 1.6) {
+            spawnSleepBubble(
+              f.x + (Math.random() - 0.5) * 60,
+              f.y - f.height * 0.22
+            );
+          }
+          if (f.sleepProgress >= 1) {
+            f.state = 'RESTED';
+            f.restedTimer = 0;
+            // Peel the top comforter partway down so the deepened rested curry is clearly revealed!
+            f.coverTarget = 0.24;
+            f.dirtySurface = true;
+            Sound.rested();
+            for (let k = 0; k < 4; k++) {
+              spawnSteam(f.x + (Math.random() - 0.5) * 70, f.y - 10, true, 1.0);
+            }
+            matchCheckTimer = 0.12;
+          }
+        }
+      }
+
+      if (f.state === 'RESTED') {
+        f.restedTimer += dt;
+        if (f.isSpecialMatch && Math.random() < dt * 2.2) {
+          sparkles.push({
+            x: f.x + (Math.random() - 0.5) * f.width * 0.65,
+            y: f.y + (Math.random() - 0.5) * f.height * 0.6,
+            vx: (Math.random() - 0.5) * 10,
+            vy: -12 - Math.random() * 14,
+            size: 5 + Math.random() * 5,
+            color: '#FFE97D',
+            life: 0,
+            maxLife: 0.9,
+            rot: Math.random() * Math.PI,
+            vRot: 1.5
+          });
+        }
+      }
+
+      // Folding & flying onto the stacked futon mountain
+      if (f.state === 'FOLDING') {
+        f.foldProgress += dt * 1.32;
+        if (f.foldProgress >= 1) {
+          stackedFutons.push({
+            canvas: f.foldedCanvas,
+            tilt: (Math.random() - 0.5) * 0.045,
+            offsetX: (Math.random() - 0.5) * 8,
+            isSpecialMatch: f.isSpecialMatch
+          });
+          stackBounceVel = 0.95;
+          Sound.stackLand();
+          futons.splice(i, 1);
+
+          // Ensure bedroom floor always has at least 1 fresh white futon ready!
+          if (futons.length === 0) {
+            addNewFuton(true);
+          } else {
+            relayoutFutons();
+          }
+          continue;
+        }
+      }
+
+      // Re-shade curry surface continuously so glossy light shimmers even when idle
+      if (f.curryScore > 0 || f.dirtySurface) {
+        f.renderSurface(elapsed + f.id * 1.7);
+      }
+    }
+
+    // 4. Stacked mountain spring bounce
+    stackBounceVel += -stackBounce * 95 * dt;
+    stackBounceVel *= Math.pow(0.05, dt);
+    stackBounce += stackBounceVel * dt;
+
+    // Occasional twinkle on matched futons in the stack
+    if (stackedFutons.length > 0 && Math.random() < dt * 1.5) {
+      const idx = Math.floor(Math.random() * stackedFutons.length);
+      if (stackedFutons[idx].isSpecialMatch) {
+        const pos = getStackItemCoords(idx, stackedFutons.length);
+        sparkles.push({
+          x: pos.x + (Math.random() - 0.5) * 90 * pos.scale,
+          y: pos.y - 12 + (Math.random() - 0.5) * 28,
+          vx: (Math.random() - 0.5) * 8,
+          vy: -10 - Math.random() * 10,
+          size: 4.5 + Math.random() * 4.5,
+          color: '#FFE97D',
+          life: 0,
+          maxLife: 0.95,
+          rot: 0,
+          vRot: 1.8
+        });
+      }
+    }
+
+    // 5. Pattern match check timer
+    if (matchCheckTimer > 0) {
+      matchCheckTimer -= dt;
+      if (matchCheckTimer <= 0) {
+        checkPatternMatches();
+      }
+    }
+
+    // 6. Update particles
+    for (let i = steamParticles.length - 1; i >= 0; i--) {
+      const p = steamParticles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        steamParticles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt + Math.sin(elapsed * 2 + p.phase) * 9 * dt;
+      p.y += p.vy * dt;
+      p.r += dt * 5.5;
+    }
+
+    for (let i = sleepBubbles.length - 1; i >= 0; i--) {
+      const b = sleepBubbles[i];
+      b.life += dt;
+      if (b.life >= b.maxLife) {
+        sleepBubbles.splice(i, 1);
+        continue;
+      }
+      b.x += Math.sin(elapsed * 2.4 + b.phase) * 14 * dt;
+      b.y += b.vy * dt;
+    }
+
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const s = sparkles[i];
+      s.life += dt;
+      if (s.life >= s.maxLife) {
+        sparkles.splice(i, 1);
+        continue;
+      }
+      if (s.life > 0) {
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        s.vx *= Math.pow(0.25, dt);
+        s.vy *= Math.pow(0.25, dt);
+        s.rot += s.vRot * dt;
+      }
+    }
+
+    for (let i = matchArcs.length - 1; i >= 0; i--) {
+      matchArcs[i].life += dt;
+      if (matchArcs[i].life >= matchArcs[i].maxLife) {
+        matchArcs.splice(i, 1);
+      }
+    }
+  }
+
+  // =========================================================
+  // Rendering: Cozy Bedroom, Oshiire Closet, Curry Pot, Futons & Stack
+  // =========================================================
+  function drawStar(x, y, size, rot, color, alpha) {
+    if (alpha <= 0) return;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    const spikes = 4;
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = (i % 2 === 0) ? size : size * 0.28;
+      const a = (i * Math.PI) / spikes;
+      if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+      else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPattingHand(x, y, scale, rot, alpha) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.scale(scale, scale);
+    ctx.globalAlpha = alpha;
+
+    // Warm soft child/parent chubby hand silhouette
+    ctx.fillStyle = '#FFE0C2';
+    ctx.strokeStyle = '#E0AE84';
+    ctx.lineWidth = 2.2;
+
+    ctx.beginPath();
+    // Palm
+    ctx.arc(0, 6, 19, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Soft rounded fingers + thumb
+    const fingers = [
+      { x: -17, y: -3, r: 6.2, a: -0.5, l: 11 },
+      { x: -10, y: -13, r: 5.8, a: -0.18, l: 14 },
+      { x: -1, y: -16, r: 6.0, a: 0.0, l: 16 },
+      { x: 8, y: -14, r: 5.7, a: 0.16, l: 14 },
+      { x: 15, y: -8, r: 5.2, a: 0.36, l: 11 }
+    ];
+    ctx.fillStyle = '#FFE0C2';
+    fingers.forEach(fg => {
+      ctx.save();
+      ctx.translate(fg.x, fg.y);
+      ctx.rotate(fg.a);
+      ctx.beginPath();
+      ctx.roundRect(-fg.r, -fg.l * 0.6, fg.r * 2, fg.l + fg.r, fg.r);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // Re-fill palm center seamlessly
+    ctx.beginPath();
+    ctx.arc(0, 6, 17.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBedroomBackground() {
+    // Extend wall & floor infinitely beyond logical stage so any iPad aspect ratio is seamless
+    const pad = 600;
+    const horizonY = 216;
+
+    // Warm plaster bedroom wall
+    const wallGrad = ctx.createLinearGradient(0, -100, 0, horizonY);
+    wallGrad.addColorStop(0, '#EFE2CA');
+    wallGrad.addColorStop(1, '#F7ECDA');
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(-pad, -pad, STAGE_W + pad * 2, horizonY + pad);
+
+    // Warm honey-wood bedroom floor
+    const floorGrad = ctx.createLinearGradient(0, horizonY, 0, STAGE_H + 150);
+    floorGrad.addColorStop(0, '#D7AB78');
+    floorGrad.addColorStop(0.5, '#DFB686');
+    floorGrad.addColorStop(1, '#CE9F6B');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(-pad, horizonY, STAGE_W + pad * 2, STAGE_H + pad * 2);
+
+    // Subtle wooden floorboard lines
+    ctx.strokeStyle = 'rgba(145, 96, 48, 0.16)';
+    ctx.lineWidth = 1.5;
+    for (let y = horizonY + 42; y < STAGE_H + 180; y += 54) {
+      ctx.beginPath();
+      ctx.moveTo(-pad, y);
+      ctx.lineTo(STAGE_W + pad, y);
+      ctx.stroke();
+    }
+
+    // Wooden baseboard molding
+    ctx.fillStyle = '#B98856';
+    ctx.fillRect(-pad, horizonY - 12, STAGE_W + pad * 2, 14);
+    ctx.fillStyle = '#9E6F40';
+    ctx.fillRect(-pad, horizonY, STAGE_W + pad * 2, 4);
+
+    // Bedroom Window (upper-left) with gently swaying branch & warm sunbeams
+    const wx = 86, wy = 34, ww = 196, wh = 144;
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(wx, wy, ww, wh, 8);
+    const skyGrad = ctx.createLinearGradient(wx, wy, wx, wy + wh);
+    skyGrad.addColorStop(0, '#FDE7B6');
+    skyGrad.addColorStop(1, '#F9C992');
+    ctx.fillStyle = skyGrad;
+    ctx.fill();
+    ctx.clip();
+
+    // Soft glowing sun disc
+    const sunPulse = Math.sin(elapsed * 0.9) * 3;
+    ctx.fillStyle = 'rgba(255, 252, 232, 0.75)';
+    ctx.beginPath();
+    ctx.arc(wx + 56, wy + 46, 26 + sunPulse, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Gently swaying leafy silhouette outside
+    const sway = Math.sin(elapsed * 1.1) * 0.06;
+    ctx.save();
+    ctx.translate(wx + ww + 8, wy + 18);
+    ctx.rotate(sway);
+    ctx.fillStyle = 'rgba(182, 148, 92, 0.36)';
+    for (let k = 0; k < 5; k++) {
+      ctx.beginPath();
+      ctx.ellipse(-28 - k * 18, 16 + k * 12, 20, 9, -0.4 + k * 0.15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    ctx.restore();
+
+    // Wooden window muntins & frame
+    ctx.strokeStyle = '#B68452';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.roundRect(wx, wy, ww, wh, 8);
+    ctx.stroke();
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(wx + ww * 0.5, wy);
+    ctx.lineTo(wx + ww * 0.5, wy + wh);
+    ctx.moveTo(wx, wy + wh * 0.52);
+    ctx.lineTo(wx + ww, wy + wh * 0.52);
+    ctx.stroke();
+
+    // Cozy Bedside Paper Lamp (upper-right)
+    const lx = 1045, ly = 165;
+    const lampGlow = ctx.createRadialGradient(lx, ly - 24, 6, lx, ly - 24, 130);
+    lampGlow.addColorStop(0, 'rgba(255, 232, 162, 0.48)');
+    lampGlow.addColorStop(1, 'rgba(255, 232, 162, 0)');
+    ctx.fillStyle = lampGlow;
+    ctx.beginPath();
+    ctx.arc(lx, ly - 24, 130, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#8F5E36';
+    ctx.beginPath();
+    ctx.roundRect(lx - 24, ly + 22, 48, 12, 4);
+    ctx.fill();
+    ctx.fillRect(lx - 5, ly - 2, 10, 26);
+
+    ctx.fillStyle = '#FFF3CE';
+    ctx.strokeStyle = '#D9B679';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(lx, ly - 22, 28, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Open Wooden Oshiire Closet (upper-center) with spare white futons
+    drawOshiireCloset();
+
+    // Soft Woven Sleeping Rug in center of bedroom floor
+    ctx.save();
+    ctx.fillStyle = 'rgba(115, 76, 38, 0.13)';
+    ctx.beginPath();
+    ctx.roundRect(272, 266, 646, 514, 28);
+    ctx.fill();
+
+    ctx.fillStyle = '#EFE3CE';
+    ctx.strokeStyle = '#DFCCA9';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.roundRect(268, 260, 646, 512, 26);
+    ctx.fill();
+    ctx.stroke();
+
+    // Subtle inner woven rug border
+    ctx.strokeStyle = 'rgba(196, 173, 138, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([10, 8]);
+    ctx.beginPath();
+    ctx.roundRect(284, 276, 614, 480, 18);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Wooden Sunoko Platform on the right where folded curry-stained futons stack up
+    ctx.save();
+    ctx.fillStyle = 'rgba(95, 58, 26, 0.16)';
+    ctx.beginPath();
+    ctx.roundRect(948, 732, 228, 34, 10);
+    ctx.fill();
+
+    ctx.fillStyle = '#C6945E';
+    ctx.strokeStyle = '#9C6D3D';
+    ctx.lineWidth = 2;
+    for (let s = 0; s < 5; s++) {
+      ctx.beginPath();
+      ctx.roundRect(952 + s * 45, 722, 38, 36, 5);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#B8834D';
+    ctx.beginPath();
+    ctx.roundRect(946, 728, 230, 12, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Drifting warm diagonal sunbeams & dust motes (continuous ambient life!)
+    ctx.save();
+    const beamAlpha = 0.085 + Math.sin(elapsed * 0.7) * 0.025;
+    const beamGrad = ctx.createLinearGradient(120, 60, 620, 620);
+    beamGrad.addColorStop(0, `rgba(255, 246, 206, ${beamAlpha * 1.6})`);
+    beamGrad.addColorStop(1, 'rgba(255, 246, 206, 0)');
+    ctx.fillStyle = beamGrad;
+    ctx.beginPath();
+    ctx.moveTo(wx + 10, wy + wh);
+    ctx.lineTo(wx + ww, wy + 12);
+    ctx.lineTo(720, 650);
+    ctx.lineTo(360, 740);
+    ctx.closePath();
+    ctx.fill();
+
+    dustMotes.forEach(m => {
+      const mx = m.x + Math.sin(elapsed * m.speed + m.phase) * 18;
+      const my = m.y + Math.cos(elapsed * m.speed * 0.8 + m.phase) * 14;
+      const a = 0.25 + 0.25 * Math.sin(elapsed * 1.4 + m.phase);
+      ctx.fillStyle = `rgba(255, 248, 215, ${a.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(mx, my, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.restore();
+  }
+
+  function drawOshiireCloset() {
+    const { x, y, w, h } = CLOSET;
+    const activeCount = futons.filter(f => f.state !== 'FOLDING').length;
+    const canAdd = activeCount < 3;
+
+    ctx.save();
+    // Closet recessed dark wood interior
+    ctx.fillStyle = '#755034';
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 6);
+    ctx.fill();
+
+    // Middle shelf inside closet
+    ctx.fillStyle = '#9D6E45';
+    ctx.fillRect(x + 6, y + h - 22, w - 12, 10);
+
+    // Spare snow-white folded futons inside open right side of closet
+    const spareCount = Math.max(1, 4 - activeCount);
+    const bob = canAdd ? Math.sin(elapsed * 2.8) * 3.2 : 0;
+
+    if (canAdd) {
+      const halo = ctx.createRadialGradient(x + 188, y + 122, 10, x + 188, y + 122, 82);
+      halo.addColorStop(0, `rgba(255, 246, 205, ${(0.35 + Math.sin(elapsed * 2.8) * 0.14).toFixed(2)})`);
+      halo.addColorStop(1, 'rgba(255, 246, 205, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(x + 188, y + 122, 82, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (let s = 0; s < spareCount; s++) {
+      const isTop = (s === spareCount - 1);
+      const fy = y + h - 42 - s * 26 + (isTop ? bob : 0);
+      const fx = x + 126;
+      const fw = 126;
+
+      // Plump 2-layer folded clean white futon
+      ctx.fillStyle = isTop && canAdd ? '#FFFFFF' : '#F4EFE7';
+      ctx.strokeStyle = '#CFC7BA';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(fx, fy, fw, 14, 7);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = isTop && canAdd ? '#FAF7F2' : '#EAE3D8';
+      ctx.beginPath();
+      ctx.roundRect(fx + 2, fy + 11, fw - 4, 14, 7);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Sliding Fusuma Door covering left 38% of closet
+    const doorW = w * 0.40;
+    ctx.fillStyle = '#F3E7D3';
+    ctx.strokeStyle = '#9C6D43';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.rect(x + 4, y + 4, doorW, h - 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Cute soft cloud motif on fusuma paper (pure shape, zero text)
+    ctx.fillStyle = 'rgba(212, 190, 158, 0.35)';
+    ctx.beginPath();
+    ctx.arc(x + 44, y + 112, 16, 0, Math.PI * 2);
+    ctx.arc(x + 62, y + 108, 20, 0, Math.PI * 2);
+    ctx.arc(x + 80, y + 114, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Round recessed door pull
+    ctx.fillStyle = '#8A5D36';
+    ctx.beginPath();
+    ctx.arc(x + doorW - 14, y + h * 0.54, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Outer wooden closet frame
+    ctx.strokeStyle = '#A67547';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 6);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCurryPot() {
+    const { x, y, rx, ry } = POT;
+    ctx.save();
+
+    // Woven straw trivet (鍋敷き) under pot
+    ctx.fillStyle = 'rgba(85, 50, 20, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(x, y + 92, rx + 20, 44, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#C99B5B';
+    ctx.strokeStyle = '#9E7138';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.ellipse(x, y + 84, rx + 14, 39, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Pot side loop handles
+    ctx.strokeStyle = '#9E331E';
+    ctx.lineWidth = 9;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.ellipse(x - rx - 8, y + 18, 18, 12, -0.2, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(x + rx + 8, y + 18, 18, 12, 0.2, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Plump terracotta-red enamel pot body
+    const bodyGrad = ctx.createLinearGradient(x - rx, y, x + rx, y + 90);
+    bodyGrad.addColorStop(0, '#E25A3C');
+    bodyGrad.addColorStop(0.55, '#CB452A');
+    bodyGrad.addColorStop(1, '#9E311B');
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.moveTo(x - rx, y);
+    ctx.lineTo(x - rx * 0.92, y + 66);
+    ctx.quadraticCurveTo(x, y + 116, x + rx * 0.92, y + 66);
+    ctx.lineTo(x + rx, y);
+    ctx.closePath();
+    ctx.fill();
+
+    // Glossy white highlight streak on enamel pot belly
+    ctx.fillStyle = 'rgba(255, 230, 215, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(x - rx * 0.52, y + 44, 12, 28, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cream enamel inner rim
+    ctx.fillStyle = '#F4ECE0';
+    ctx.strokeStyle = '#AC3922';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Simmering rich curry roux inside the pot
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(x, y + 3, rx - 8, ry - 7, 0, 0, Math.PI * 2);
+    ctx.clip();
+
+    const rouxGrad = ctx.createRadialGradient(x - 16, y - 8, 8, x, y + 4, rx);
+    rouxGrad.addColorStop(0, '#C87B22');
+    rouxGrad.addColorStop(0.6, '#A86116');
+    rouxGrad.addColorStop(1, '#85490E');
+    ctx.fillStyle = rouxGrad;
+    ctx.fillRect(x - rx, y - ry, rx * 2, ry * 2);
+
+    // Gentle rotating simmer swirl & chunks
+    const sw = elapsed * 0.45;
+    ctx.strokeStyle = 'rgba(236, 172, 62, 0.34)';
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(x, y + 3, 38, sw, sw + 2.1);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x, y + 3, 20, -sw * 1.2, -sw * 1.2 + 1.8);
+    ctx.stroke();
+
+    // Floating carrot & potato bits in the pot
+    const potBits = [
+      { a: 0.4, r: 34, c: '#EB7134', s: 6.5 },
+      { a: 2.1, r: 28, c: '#F1C564', s: 7.0 },
+      { a: 3.7, r: 42, c: '#EB7134', s: 6.0 },
+      { a: 5.1, r: 22, c: '#F1C564', s: 6.2 }
+    ];
+    potBits.forEach(b => {
+      const bx = x + Math.cos(b.a + sw * 0.35) * b.r * 1.15;
+      const by = y + 3 + Math.sin(b.a + sw * 0.35) * b.r * 0.62;
+      ctx.fillStyle = b.c;
+      ctx.beginPath();
+      ctx.roundRect(bx - b.s * 0.5, by - b.s * 0.45, b.s, b.s * 0.85, 2.5);
+      ctx.fill();
+    });
+
+    // Simmering bubbles swelling & popping gently
+    potBubbles.forEach(pb => {
+      const t = pb.life / pb.maxLife;
+      const r = pb.maxR * Math.sin(t * Math.PI);
+      ctx.fillStyle = `rgba(235, 165, 58, ${(0.55 * (1 - t)).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(pb.x, pb.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = `rgba(255, 236, 178, ${(0.7 * (1 - t)).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(pb.x - r * 0.28, pb.y - r * 0.28, r * 0.32, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Continuous shimmering wet highlight arc on curry pot surface
+    const sheenX = x - 18 + Math.sin(elapsed * 1.5) * 10;
+    const sheenY = y - 12 + Math.cos(elapsed * 1.2) * 5;
+    ctx.strokeStyle = 'rgba(255, 240, 190, 0.48)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.ellipse(sheenX, sheenY, 26, 10, -0.18, 0.2, 2.2);
+    ctx.stroke();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawFuton(f) {
+    if (f.state === 'FOLDING') {
+      drawFoldingFuton(f);
+      return;
+    }
+
+    const popScale = f.spawnAnim < 1
+      ? (1 - Math.pow(1 - f.spawnAnim, 3) + Math.sin(f.spawnAnim * Math.PI) * 0.08)
+      : 1;
+
+    // Gentle sleepy breathing rise-and-fall while sleeping!
+    const sleepBreath = (f.state === 'SLEEPING' && f.patCount >= 1)
+      ? Math.sin(elapsed * 2.1 + f.id) * 0.018
+      : 0;
+
+    const w = f.width * popScale * (1 + f.squish * 0.05 + sleepBreath);
+    const h = f.height * popScale * (1 - f.squish * 0.04 + sleepBreath);
+
+    ctx.save();
+    ctx.translate(f.x, f.y);
+
+    // Special Match warm golden aura ring
+    if (f.matchGlow > 0 || f.isSpecialMatch) {
+      const glowA = f.matchGlow * 0.55 + (f.isSpecialMatch ? 0.16 + Math.sin(elapsed * 3) * 0.05 : 0);
+      ctx.save();
+      ctx.fillStyle = `rgba(255, 226, 118, ${glowA.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.roundRect(-w * 0.54, -h * 0.53, w * 1.08, h * 1.06, 34);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Fluffy mattress drop shadow on bedroom rug
+    ctx.fillStyle = 'rgba(82, 54, 25, 0.17)';
+    ctx.beginPath();
+    ctx.roundRect(-w * 0.48 + 5, -h * 0.48 + 9, w * 0.96, h * 0.96, 26);
+    ctx.fill();
+
+    // Thick puffy white futon side thickness (3D depth edge)
+    ctx.fillStyle = '#E5DFD5';
+    ctx.beginPath();
+    ctx.roundRect(-w * 0.475, -h * 0.475 + 5, w * 0.95, h * 0.95, 24);
+    ctx.fill();
+
+    // 1. Main Quilted White Mattress + Seam Curry Rivers + Turmeric Stains
+    ctx.drawImage(f.surfCanvas, -w * 0.5, -h * 0.5, w, h);
+
+    // 2. Cute curry chunks (carrots, potatoes, meat) nestled in the roux
+    if (f.chunks.length > 0) {
+      const dark = f.sleepProgress;
+      f.chunks.forEach(ch => {
+        const cx = (ch.u - 0.5) * w;
+        const cy = (ch.v - 0.5) * h;
+        const cs = ch.size * f.scale;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(ch.rot);
+        if (ch.type === 'carrot') {
+          ctx.fillStyle = dark > 0.5 ? '#C85620' : '#E86E2E';
+        } else if (ch.type === 'potato') {
+          ctx.fillStyle = dark > 0.5 ? '#CFA042' : '#ECC35E';
+        } else {
+          ctx.fillStyle = dark > 0.5 ? '#5E2E10' : '#7D4118';
+        }
+        ctx.beginPath();
+        ctx.roundRect(-cs * 0.55, -cs * 0.48, cs * 1.1, cs * 0.96, cs * 0.3);
+        ctx.fill();
+        // Wet curry glaze dot on chunk
+        ctx.fillStyle = 'rgba(255, 240, 195, 0.42)';
+        ctx.beginPath();
+        ctx.arc(-cs * 0.18, -cs * 0.15, cs * 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+
+    // 3. Plump Snow-White Pillow (枕) at the head of the futon
+    const pw = w * 0.52;
+    const ph = h * 0.135;
+    const py = -h * 0.375;
+    ctx.fillStyle = 'rgba(155, 145, 132, 0.22)';
+    ctx.beginPath();
+    ctx.roundRect(-pw * 0.5 + 2, py - ph * 0.5 + 4, pw, ph, 14);
+    ctx.fill();
+
+    const pilGrad = ctx.createLinearGradient(0, py - ph * 0.5, 0, py + ph * 0.5);
+    pilGrad.addColorStop(0, '#FFFFFF');
+    pilGrad.addColorStop(1, '#EEEAE2');
+    ctx.fillStyle = pilGrad;
+    ctx.strokeStyle = '#DAD3C7';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.roundRect(-pw * 0.5, py - ph * 0.5, pw, ph, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    // Soft center dimple crease on pillow
+    ctx.strokeStyle = 'rgba(195, 188, 176, 0.55)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(0, py + 2, pw * 0.18, 0.25 * Math.PI, 0.75 * Math.PI);
+    ctx.stroke();
+
+    // 4. Fluffy White Top Comforter (掛け布団)
+    drawTopComforter(f, w, h);
+
+    // 5. Gentle corner-fold flutter cue after rested so child sees they can tap to fold
+    if (f.state === 'RESTED' && f.restedTimer > 2.0) {
+      const flutter = (Math.sin(elapsed * 3.4) * 0.5 + 0.5) * 8;
+      ctx.save();
+      ctx.fillStyle = '#F4EFE6';
+      ctx.strokeStyle = '#CFC6B8';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.45 - 24 - flutter, -h * 0.46);
+      ctx.quadraticCurveTo(w * 0.45, -h * 0.46 + 10, w * 0.45, -h * 0.46 + 24 + flutter);
+      ctx.quadraticCurveTo(w * 0.43 - 14, -h * 0.44 + 14, w * 0.45 - 24 - flutter, -h * 0.46);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawTopComforter(f, w, h) {
+    const c = f.coverAmount;
+    const footY = h * 0.455;
+    // Invite wiggle when open futon has curry poured on it
+    const inviteBob = (f.state === 'OPEN' && f.curryScore >= 16 && c < 0.05)
+      ? Math.max(0, Math.sin(elapsed * 3.2)) * 5.5
+      : 0;
+
+    // Top edge of comforter moves from rolled bolster at foot (v ~ 0.77) up to chin below pillow (v ~ 0.21)
+    const topY = (h * 0.30 - inviteBob) * (1 - c) + (-h * 0.275) * c;
+    const cw = w * 0.94;
+    const ch = Math.max(h * 0.155, footY - topY);
+
+    ctx.save();
+
+    // Drop shadow cast by top comforter onto mattress & curry underneath
+    ctx.fillStyle = 'rgba(75, 55, 32, 0.16)';
+    ctx.beginPath();
+    ctx.roundRect(-cw * 0.5, topY - 3, cw, ch + 5, 20);
+    ctx.fill();
+
+    // Main snow-white puffy comforter shape
+    ctx.beginPath();
+    ctx.roundRect(-cw * 0.5, topY, cw, ch, 20);
+    const comfGrad = ctx.createLinearGradient(0, topY, 0, footY);
+    comfGrad.addColorStop(0, '#FFFFFF');
+    comfGrad.addColorStop(0.18, '#FAF7F1');
+    comfGrad.addColorStop(0.85, '#F5F0E7');
+    comfGrad.addColorStop(1, '#E7E0D4');
+    ctx.fillStyle = comfGrad;
+    ctx.fill();
+
+    // Clip interior details to comforter silhouette
+    ctx.save();
+    ctx.clip();
+
+    // When pulled over wet curry, curry stain softly glows/soaks into the comforter from underneath!
+    if (c > 0.25 && f.curryScore > 0) {
+      const seepAlpha = Math.min(0.42, (0.14 + f.patCount * 0.045 + f.sleepProgress * 0.18) * c);
+      ctx.globalAlpha = seepAlpha;
+      ctx.drawImage(f.surfCanvas, -w * 0.5, -h * 0.5, w, h);
+      ctx.globalAlpha = 1;
+
+      // Warm restful amber glow pulsing softly while curry is sleeping
+      if (f.state === 'SLEEPING' && f.patCount >= 1) {
+        const pulse = 0.08 + Math.sin(elapsed * 2.2) * 0.04;
+        ctx.fillStyle = `rgba(235, 162, 38, ${pulse.toFixed(2)})`;
+        ctx.fillRect(-cw * 0.5, topY, cw, ch);
+      }
+    }
+
+    // Soft quilted seam lines on the white top comforter
+    ctx.strokeStyle = 'rgba(205, 197, 184, 0.55)';
+    ctx.lineWidth = 1.6;
+    if (c > 0.18) {
+      const seamCols = [-cw * 0.18, cw * 0.18];
+      seamCols.forEach(sx => {
+        ctx.beginPath();
+        ctx.moveTo(sx, topY + 18);
+        ctx.lineTo(sx, footY - 12);
+        ctx.stroke();
+      });
+      const rows = Math.floor(ch / 64);
+      for (let r = 1; r <= rows; r++) {
+        const sy = topY + 22 + r * 58;
+        if (sy < footY - 16) {
+          ctx.beginPath();
+          ctx.moveTo(-cw * 0.44, sy);
+          ctx.quadraticCurveTo(0, sy + 5, cw * 0.44, sy);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Folded collar cuff along top edge of comforter
+    const cuffH = Math.min(24, ch * 0.36);
+    const cuffGrad = ctx.createLinearGradient(0, topY, 0, topY + cuffH);
+    cuffGrad.addColorStop(0, '#FFFFFF');
+    cuffGrad.addColorStop(1, '#EDE7DC');
+    ctx.fillStyle = cuffGrad;
+    ctx.fillRect(-cw * 0.5, topY, cw, cuffH);
+    ctx.strokeStyle = 'rgba(198, 190, 178, 0.75)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-cw * 0.48, topY + cuffH);
+    ctx.quadraticCurveTo(0, topY + cuffH + 4, cw * 0.48, topY + cuffH);
+    ctx.stroke();
+
+    // Dimple ripple rings where patted ("Pon-Pon")
+    f.patHands.forEach(ph => {
+      const t = ph.life / 0.65;
+      const hx = (ph.u - 0.5) * w;
+      const hy = (ph.v - 0.5) * h;
+      ctx.strokeStyle = `rgba(195, 175, 148, ${((1 - t) * 0.55).toFixed(2)})`;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 14 + t * 24, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    ctx.restore();
+
+    // Outer comforter crisp contour
+    ctx.strokeStyle = '#D7CFC2';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.roundRect(-cw * 0.5, topY, cw, ch, 20);
+    ctx.stroke();
+
+    // Active patting hands ("手でポンポン")
+    f.patHands.forEach(ph => {
+      const t = ph.life / 0.65;
+      const hx = (ph.u - 0.5) * w;
+      const hy = (ph.v - 0.5) * h;
+      const pressScale = (0.92 + Math.sin(t * Math.PI) * 0.12) * f.scale;
+      const alpha = t < 0.2 ? (t / 0.2) : (1 - (t - 0.2) / 0.8);
+      drawPattingHand(hx, hy, pressScale, ph.rot, alpha * 0.92);
+    });
+
+    // Gentle wordless floating hand gesture hint if covered & not yet patted
+    if (f.state === 'SLEEPING' && f.patCount === 0 && f.sleepWaitTimer > 1.3) {
+      const cycle = (f.sleepWaitTimer - 1.3) % 2.0;
+      if (cycle < 1.3) {
+        const patWave = Math.abs(Math.sin(cycle * Math.PI * 2.1));
+        const lift = patWave * 14;
+        const hintAlpha = Math.sin((cycle / 1.3) * Math.PI) * 0.58;
+        drawPattingHand(8, (topY + footY) * 0.5 - lift, 0.95 * f.scale, -0.12, hintAlpha);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawFoldingFuton(f) {
+    const t = Math.min(1, f.foldProgress);
+    ctx.save();
+
+    if (t < 0.42) {
+      // Phase 1: Folding into thirds right on the rug
+      const k = t / 0.42;
+      const foldScaleY = 1 - k * 0.66;
+      const foldScaleX = 1 - k * 0.24;
+      ctx.translate(f.foldStartX, f.foldStartY);
+      ctx.scale(foldScaleX, foldScaleY);
+      const w = f.width;
+      const h = f.height;
+      ctx.fillStyle = '#F5EFE6';
+      ctx.beginPath();
+      ctx.roundRect(-w * 0.48, -h * 0.48, w * 0.96, h * 0.96, 26);
+      ctx.fill();
+      ctx.drawImage(f.surfCanvas, -w * 0.5, -h * 0.5, w, h);
+    } else {
+      // Phase 2: Plump curry-stained 3-folded futon arcing onto the stack!
+      const k = (t - 0.42) / 0.58;
+      const ease = 1 - Math.pow(1 - k, 2.4);
+      const x = f.foldStartX + (f.foldTargetX - f.foldStartX) * ease;
+      const arcLift = Math.sin(k * Math.PI) * 115;
+      const y = f.foldStartY + (f.foldTargetY - f.foldStartY) * ease - arcLift;
+      const dest = getStackItemCoords(stackedFutons.length, stackedFutons.length + 1);
+      const sc = 1 + (dest.scale - 1) * ease;
+      ctx.translate(x, y);
+      ctx.scale(sc, sc);
+      if (f.foldedCanvas) {
+        ctx.drawImage(f.foldedCanvas, -f.foldedCanvas.width * 0.5, -f.foldedCanvas.height * 0.5);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawStackedFutonMountain() {
+    const total = stackedFutons.length;
+    if (total === 0) return;
+
+    for (let i = 0; i < total; i++) {
+      const item = stackedFutons[i];
+      const pos = getStackItemCoords(i, total);
+      // Progressive cushioned squish bounce up the stack
+      const heightRatio = (i + 1) / total;
+      const squishY = 1 - stackBounce * 0.14 * heightRatio;
+      const squishX = 1 + stackBounce * 0.08 * heightRatio;
+      const dropY = stackBounce * 14 * heightRatio;
+
+      ctx.save();
+      ctx.translate(pos.x + item.offsetX, pos.y + dropY);
+      ctx.rotate(item.tilt);
+      ctx.scale(pos.scale * squishX, pos.scale * squishY);
+      if (item.canvas) {
+        ctx.drawImage(item.canvas, -item.canvas.width * 0.5, -item.canvas.height * 0.5);
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawLadle() {
+    ctx.save();
+    ctx.translate(ladle.x, ladle.y);
+    ctx.rotate(ladle.tilt);
+
+    //Pouring thick curry stream down onto the futon!
+    if (ladle.dragging && ladle.pouring) {
+      const streamGrad = ctx.createLinearGradient(6, 12, 12, 36);
+      streamGrad.addColorStop(0, '#B86A17');
+      streamGrad.addColorStop(1, '#D68922');
+      ctx.strokeStyle = streamGrad;
+      ctx.lineWidth = 8 + Math.sin(elapsed * 22) * 1.8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(8, 12);
+      ctx.quadraticCurveTo(14, 24, 10, 34);
+      ctx.stroke();
+
+      // Gloss highlight on pouring curry ribbon
+      ctx.strokeStyle = 'rgba(255, 232, 165, 0.55)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(6, 14);
+      ctx.lineTo(8, 30);
+      ctx.stroke();
+    }
+
+    // Soft shadow beneath ladle when lifted over bedroom
+    if (ladle.dragging) {
+      ctx.fillStyle = 'rgba(65, 42, 18, 0.18)';
+      ctx.beginPath();
+      ctx.ellipse(8, 36, 28, 13, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Stainless steel neck & wooden handle extending up-left
+    ctx.strokeStyle = '#C6CFD6';
+    ctx.lineWidth = 8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-14, -6);
+    ctx.lineTo(-42, -46);
+    ctx.stroke();
+
+    // Warm wooden grip handle
+    ctx.strokeStyle = '#8B542F';
+    ctx.lineWidth = 13;
+    ctx.beginPath();
+    ctx.moveTo(-38, -41);
+    ctx.lineTo(-82, -102);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#A86B40';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-40, -44);
+    ctx.lineTo(-81, -100);
+    ctx.stroke();
+
+    // Ladle outer stainless steel bowl
+    const bowlGrad = ctx.createLinearGradient(-32, -12, 32, 24);
+    bowlGrad.addColorStop(0, '#F3F7FA');
+    bowlGrad.addColorStop(0.5, '#CFD8DF');
+    bowlGrad.addColorStop(1, '#9BA7B0');
+    ctx.fillStyle = bowlGrad;
+    ctx.strokeStyle = '#87939C';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 2, 31, 0.02 * Math.PI, 0.98 * Math.PI);
+    ctx.ellipse(0, 2, 31, 16, 0, Math.PI, 0, true);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Ladle bowl interior
+    ctx.fillStyle = '#BCC6CE';
+    ctx.beginPath();
+    ctx.ellipse(0, 1, 29, 14.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rich glossy curry roux inside the ladle bowl
+    if (ladle.fill > 0.05) {
+      const fScale = 0.45 + ladle.fill * 0.52;
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(0, 1, 27.5, 13.5, 0, 0, Math.PI * 2);
+      ctx.clip();
+
+      ctx.fillStyle = '#B46716';
+      ctx.beginPath();
+      ctx.ellipse(1, 3 + (1 - ladle.fill) * 6, 28 * fScale, 14 * fScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Shimmering specular highlight on curry in ladle
+      ctx.strokeStyle = 'rgba(255, 236, 178, 0.62)';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.ellipse(-5 + Math.sin(elapsed * 2) * 2, 0 + (1 - ladle.fill) * 5, 12 * fScale, 4.5 * fScale, -0.1, 0.2, 2.3);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Bowl rim highlight
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, 1, 29.5, 14.8, 0, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    // Soft curling steam wisps
+    steamParticles.forEach(p => {
+      const t = p.life / p.maxLife;
+      const a = Math.sin(t * Math.PI) * (p.warmTint ? 0.34 : 0.26);
+      ctx.fillStyle = p.warmTint
+        ? `rgba(255, 240, 200, ${a.toFixed(3)})`
+        : `rgba(255, 252, 246, ${a.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Dreamy wordless sleep bubbles (zero letters!)
+    sleepBubbles.forEach(b => {
+      const t = b.life / b.maxLife;
+      const a = Math.sin(t * Math.PI) * 0.62;
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 248, 222, ${a.toFixed(3)})`;
+      ctx.fillStyle = `rgba(255, 244, 200, ${(a * 0.32).toFixed(3)})`;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = `rgba(255, 255, 255, ${(a * 0.8).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(b.x - b.r * 0.32, b.y - b.r * 0.32, b.r * 0.24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Golden constellation bridge arc when 2 futons match curry patterns!
+    matchArcs.forEach(arc => {
+      const t = arc.life / arc.maxLife;
+      const a = Math.sin(t * Math.PI) * 0.72;
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 232, 130, ${a.toFixed(3)})`;
+      ctx.lineWidth = 5 * (1 - t * 0.4);
+      ctx.lineCap = 'round';
+      ctx.setLineDash([8, 10]);
+      ctx.lineDashOffset = -elapsed * 45;
+      ctx.beginPath();
+      const midX = (arc.x1 + arc.x2) * 0.5;
+      const midY = Math.min(arc.y1, arc.y2) - 105;
+      ctx.moveTo(arc.x1, arc.y1);
+      ctx.quadraticCurveTo(midX, midY, arc.x2, arc.y2);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // Special Match Kirakira stars
+    sparkles.forEach(s => {
+      if (s.life < 0) return;
+      const t = s.life / s.maxLife;
+      const a = Math.sin(t * Math.PI);
+      const sc = s.size * (0.5 + Math.sin(t * Math.PI) * 0.65);
+      drawStar(s.x, s.y, sc, s.rot, s.color, a);
+    });
+  }
+
+  function render() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.save();
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    drawBedroomBackground();
+    drawStackedFutonMountain();
+
+    // Draw floor futons first, then folding futons flying in front
+    for (let i = 0; i < futons.length; i++) {
+      if (futons[i].state !== 'FOLDING') drawFuton(futons[i]);
+    }
+    for (let i = 0; i < futons.length; i++) {
+      if (futons[i].state === 'FOLDING') drawFuton(futons[i]);
+    }
+
+    drawCurryPot();
+    drawParticles();
+    drawLadle();
+
+    ctx.restore();
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
